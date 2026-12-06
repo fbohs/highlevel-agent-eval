@@ -8,13 +8,8 @@ import {
   type AgentRunResult,
   type AgentTool,
 } from '@/api/client'
-
-interface Activity {
-  tool: string
-  builtIn: boolean
-  durationMs: number | null
-  isError: boolean
-}
+import TraceView from '@/components/TraceView.vue'
+import { hydrateSpans, startSpan, type TraceSpan } from '@/components/trace'
 
 const input = ref('')
 const model = ref('')
@@ -25,7 +20,7 @@ const selectedTools = ref<string[]>([])
 
 const loading = ref(false)
 const output = ref('')
-const activity = ref<Activity[]>([])
+const spans = ref<TraceSpan[]>([])
 const result = ref<AgentRunResult | null>(null)
 const error = ref<string | null>(null)
 
@@ -49,7 +44,7 @@ onMounted(async () => {
 async function submit() {
   loading.value = true
   output.value = ''
-  activity.value = []
+  spans.value = []
   result.value = null
   error.value = null
 
@@ -70,18 +65,14 @@ async function submit() {
             output.value += event.text
             break
           case 'tool.started':
-            activity.value.push({
-              tool: event.tool,
-              builtIn: event.builtIn,
-              durationMs: null,
-              isError: false,
-            })
+            spans.value.push(startSpan(event.tool, event.builtIn))
             break
           case 'tool.completed':
             finish(event.tool, event.durationMs, event.isError)
             break
           case 'run.completed':
             result.value = event.data
+            spans.value = hydrateSpans(spans.value, event.data)
             // The terminal frame is authoritative; deltas are a preview of it.
             output.value = event.data.output
             break
@@ -103,8 +94,8 @@ async function submit() {
 }
 
 function finish(tool: string, durationMs: number, isError: boolean) {
-  const entry = activity.value.find((item) => item.tool === tool && item.durationMs === null)
-  if (entry) Object.assign(entry, { durationMs, isError })
+  const span = spans.value.find((item) => item.tool === tool && item.durationMs === null)
+  if (span) Object.assign(span, { durationMs, isError })
 }
 
 function cancel() {
@@ -147,16 +138,20 @@ function cancel() {
       </div>
     </form>
 
-    <ul v-if="activity.length" class="activity">
-      <li v-for="(item, index) in activity" :key="`${item.tool}-${index}`">
-        {{ item.tool }}<span v-if="item.builtIn"> (built-in)</span>
-        <span v-if="item.durationMs === null">…</span>
-        <span v-else :class="{ error: item.isError }"> {{ item.durationMs }}ms</span>
-      </li>
-    </ul>
+    <TraceView
+      v-if="spans.length || result"
+      :spans="spans"
+      :model="result?.model ?? model"
+      :running="loading"
+      :result="result"
+    />
 
     <pre v-if="output" class="output">{{ output }}<span v-if="loading" class="caret" /></pre>
-    <pre v-if="result" class="result">{{ result }}</pre>
+
+    <details v-if="result">
+      <summary>Raw run</summary>
+      <pre class="result">{{ result }}</pre>
+    </details>
     <p v-if="error" class="error">{{ error }}</p>
   </main>
 </template>
@@ -223,10 +218,13 @@ legend {
   gap: 0.5rem;
 }
 
-.activity {
-  margin: 1.5rem 0 0;
-  padding-left: 1.25rem;
+details {
+  margin-top: 1rem;
   font-size: 0.875rem;
+}
+
+summary {
+  cursor: pointer;
   color: #52525b;
 }
 

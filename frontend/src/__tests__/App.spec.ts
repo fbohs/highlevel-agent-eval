@@ -157,8 +157,44 @@ describe('App', () => {
     await wrapper.get('textarea').setValue('status of A100?')
     await wrapper.get('form').trigger('submit')
 
-    await vi.waitFor(() => expect(wrapper.get('.activity').text()).toContain('12ms'))
-    expect(wrapper.get('.activity').text()).toContain('get_order')
+    await vi.waitFor(() => expect(wrapper.get('.trace').text()).toContain('12ms'))
+    expect(wrapper.get('.trace').text()).toContain('get_order')
+  })
+
+  it('fills the trace spans with the payloads the terminal frame carries', async () => {
+    const call = {
+      tool: 'get_order',
+      args: { order_id: 'A100' },
+      result: 'tool get_order is not enabled for this run',
+      isError: true,
+      denied: true,
+      durationMs: 0,
+    }
+
+    replay(
+      { type: 'tool.started', tool: 'get_order', builtIn: false },
+      { type: 'tool.completed', tool: 'get_order', builtIn: false, durationMs: 0, isError: false },
+      {
+        type: 'run.completed',
+        data: {
+          ...RESULT,
+          evalToolCalls: [call],
+          usage: { promptTokens: 1000, completionTokens: 234 },
+        },
+      },
+    )
+
+    const wrapper = mount(App)
+    await ready(wrapper)
+    await wrapper.get('textarea').setValue('status of A100?')
+    await wrapper.get('form').trigger('submit')
+
+    await vi.waitFor(() => expect(wrapper.find('.payload').exists()).toBe(true))
+
+    const trace = wrapper.get('.trace').text()
+    expect(wrapper.get('.payload').text()).toContain('A100')
+    expect(trace).toContain('denied')
+    expect(trace).toContain('1,234')
   })
 
   it('renders a failure frame, which arrives on an otherwise healthy stream', async () => {
