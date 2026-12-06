@@ -16,3 +16,6 @@ npm-debug.log*
 .env
 .env.*
 !.env.example
+
+# eval tool selection + trajectory written at runtime
+.eval-runtime/
