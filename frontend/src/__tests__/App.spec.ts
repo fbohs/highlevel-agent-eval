@@ -1,15 +1,72 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import App from '../App.vue'
-import { runAgent } from '@/api/client'
+import {
+  fetchModels,
+  fetchTools,
+  streamAgent,
+  type AgentRunResult,
+  type AgentStreamEvent,
+} from '@/api/client'
 
-vi.mock('@/api/client', () => ({ runAgent: vi.fn<typeof runAgent>() }))
+vi.mock('@/api/client', () => ({
+  fetchModels: vi.fn<typeof fetchModels>(),
+  fetchTools: vi.fn<typeof fetchTools>(),
+  streamAgent: vi.fn<typeof streamAgent>(),
+}))
 
-const runAgentMock = vi.mocked(runAgent)
+const fetchModelsMock = vi.mocked(fetchModels)
+const fetchToolsMock = vi.mocked(fetchTools)
+const streamAgentMock = vi.mocked(streamAgent)
+
+const MODELS = [
+  { id: 'claude-opus-5', label: 'Claude Opus 5' },
+  { id: 'claude-sonnet-5', label: 'Claude Sonnet 5' },
+]
+
+const TOOLS = [
+  { id: 'get_order', label: 'Order lookup' },
+  { id: 'calculator', label: 'Calculator' },
+]
+
+const RESULT: AgentRunResult = {
+  output: 'Success',
+  model: 'claude-sonnet-5',
+  toolsSelected: ['get_order', 'calculator'],
+  toolsCalled: [],
+  toolEvents: [],
+  evalToolCalls: [],
+  runId: 'run-1',
+  hermesRunId: 'run_abc123',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  latencyMs: 1234,
+  usage: null,
+}
+
+// Replays frames through the component's handler the way the real stream would.
+const replay = (...events: AgentStreamEvent[]) =>
+  streamAgentMock.mockImplementation(async (_request, onEvent) => {
+    for (const event of events) {
+      onEvent(event)
+      await Promise.resolve()
+    }
+  })
+
+const completes = () => replay({ type: 'run.completed', data: RESULT })
+
+const ready = (wrapper: ReturnType<typeof mount>) =>
+  vi.waitFor(() => {
+    expect(wrapper.findAll('option')).toHaveLength(2)
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(2)
+  })
 
 describe('App', () => {
   beforeEach(() => {
-    runAgentMock.mockReset()
+    streamAgentMock.mockReset()
+    fetchModelsMock.mockReset()
+    fetchToolsMock.mockReset()
+    fetchModelsMock.mockResolvedValue(MODELS)
+    fetchToolsMock.mockResolvedValue(TOOLS)
   })
 
   it('disables submit until there is input', async () => {
@@ -22,27 +79,141 @@ describe('App', () => {
     expect(button.attributes('disabled')).toBeUndefined()
   })
 
-  it('renders the agent output on success', async () => {
-    runAgentMock.mockResolvedValue({
-      output: 'Success',
-      runId: 'run-1',
-      createdAt: '2026-01-01T00:00:00.000Z',
-    })
+  it('offers the models the backend advertises and defaults to the first', async () => {
+    const wrapper = mount(App)
+    await ready(wrapper)
+
+    expect(wrapper.findAll('option').map((o) => o.text())).toEqual([
+      'Claude Opus 5',
+      'Claude Sonnet 5',
+    ])
+    expect(wrapper.get('select').element.value).toBe('claude-opus-5')
+  })
+
+  it('offers the tools the backend advertises, all enabled by default', async () => {
+    const wrapper = mount(App)
+    await ready(wrapper)
+
+    expect(wrapper.findAll('fieldset label').map((l) => l.text())).toEqual([
+      'Order lookup',
+      'Calculator',
+    ])
+    for (const box of wrapper.findAll<HTMLInputElement>('input[type="checkbox"]')) {
+      expect(box.element.checked).toBe(true)
+    }
+  })
+
+  it('sends the selected model and tools with the prompt', async () => {
+    completes()
 
     const wrapper = mount(App)
+    await ready(wrapper)
+
     await wrapper.get('textarea').setValue('hello')
+    await wrapper.get('select').setValue('claude-sonnet-5')
     await wrapper.get('form').trigger('submit')
     await vi.waitFor(() => expect(wrapper.find('.result').exists()).toBe(true))
 
-    expect(runAgentMock).toHaveBeenCalledWith({
-      input: 'hello',
-      config: { memory: false },
-    })
+    expect(streamAgentMock).toHaveBeenCalledWith(
+      { input: 'hello', model: 'claude-sonnet-5', tools: ['get_order', 'calculator'] },
+      expect.any(Function),
+      expect.any(AbortSignal),
+    )
     expect(wrapper.get('.result').text()).toContain('Success')
   })
 
-  it('renders the error message on failure', async () => {
-    runAgentMock.mockRejectedValue(new Error('input should not be empty'))
+  it('renders output deltas as they arrive, before the run finishes', async () => {
+    let emit: (event: AgentStreamEvent) => void = () => undefined
+    streamAgentMock.mockImplementation(
+      (_request, onEvent) =>
+        new Promise(() => {
+          emit = onEvent
+        }),
+    )
+
+    const wrapper = mount(App)
+    await ready(wrapper)
+    await wrapper.get('textarea').setValue('count to three')
+    await wrapper.get('form').trigger('submit')
+
+    emit({ type: 'output.delta', text: 'One, ' })
+    emit({ type: 'output.delta', text: 'two, three.' })
+    await vi.waitFor(() => expect(wrapper.get('.output').text()).toBe('One, two, three.'))
+
+    // Still streaming: the final metadata is not there yet.
+    expect(wrapper.find('.result').exists()).toBe(false)
+    expect(wrapper.get('button').text()).toBe('Running…')
+  })
+
+  it('shows a tool call while it runs and its duration once it completes', async () => {
+    replay(
+      { type: 'tool.started', tool: 'get_order', builtIn: false },
+      { type: 'tool.completed', tool: 'get_order', builtIn: false, durationMs: 12, isError: false },
+      { type: 'run.completed', data: RESULT },
+    )
+
+    const wrapper = mount(App)
+    await ready(wrapper)
+    await wrapper.get('textarea').setValue('status of A100?')
+    await wrapper.get('form').trigger('submit')
+
+    await vi.waitFor(() => expect(wrapper.get('.activity').text()).toContain('12ms'))
+    expect(wrapper.get('.activity').text()).toContain('get_order')
+  })
+
+  it('renders a failure frame, which arrives on an otherwise healthy stream', async () => {
+    replay({ type: 'run.failed', statusCode: 502, message: 'Hermes could not complete the run.' })
+
+    const wrapper = mount(App)
+    await ready(wrapper)
+    await wrapper.get('textarea').setValue('hello')
+    await wrapper.get('form').trigger('submit')
+
+    await vi.waitFor(() => expect(wrapper.find('.error').exists()).toBe(true))
+    expect(wrapper.get('.error').text()).toBe('Hermes could not complete the run.')
+  })
+
+  it('sends only the tools left checked', async () => {
+    completes()
+
+    const wrapper = mount(App)
+    await ready(wrapper)
+
+    // Unchecking the calculator is how a task pins the agent to one tool.
+    await wrapper.get('input[value="calculator"]').setValue(false)
+    await wrapper.get('textarea').setValue('status of A100?')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.find('.result').exists()).toBe(true))
+
+    expect(streamAgentMock).toHaveBeenCalledWith(
+      { input: 'status of A100?', model: 'claude-opus-5', tools: ['get_order'] },
+      expect.any(Function),
+      expect.any(AbortSignal),
+    )
+  })
+
+  it('sends an empty selection when every tool is unchecked', async () => {
+    completes()
+
+    const wrapper = mount(App)
+    await ready(wrapper)
+
+    for (const box of wrapper.findAll('input[type="checkbox"]')) {
+      await box.setValue(false)
+    }
+    await wrapper.get('textarea').setValue('capital of France?')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.find('.result').exists()).toBe(true))
+
+    expect(streamAgentMock).toHaveBeenCalledWith(
+      { input: 'capital of France?', model: 'claude-opus-5', tools: [] },
+      expect.any(Function),
+      expect.any(AbortSignal),
+    )
+  })
+
+  it('renders the error message on a transport failure', async () => {
+    streamAgentMock.mockRejectedValue(new Error('input should not be empty'))
 
     const wrapper = mount(App)
     await wrapper.get('textarea').setValue('hello')
@@ -50,5 +221,35 @@ describe('App', () => {
     await vi.waitFor(() => expect(wrapper.find('.error').exists()).toBe(true))
 
     expect(wrapper.get('.error').text()).toBe('input should not be empty')
+  })
+
+  it('stays quiet when the user cancels the run', async () => {
+    streamAgentMock.mockImplementation(
+      (_request, _onEvent, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('aborted')))
+        }),
+    )
+
+    const wrapper = mount(App)
+    await ready(wrapper)
+    await wrapper.get('textarea').setValue('loop forever')
+    await wrapper.get('form').trigger('submit')
+
+    await wrapper.get('button[type="button"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('button').text()).toBe('Run agent'))
+
+    expect(wrapper.find('.error').exists()).toBe(false)
+  })
+
+  it('surfaces a failure to load the catalogues', async () => {
+    fetchToolsMock.mockRejectedValue(new Error('Could not reach the API.'))
+
+    const wrapper = mount(App)
+    await vi.waitFor(() => expect(wrapper.find('.error').exists()).toBe(true))
+
+    expect(wrapper.get('.error').text()).toBe('Could not reach the API.')
+    expect(wrapper.get('select').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('fieldset').attributes('disabled')).toBeDefined()
   })
 })
