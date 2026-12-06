@@ -99,6 +99,47 @@ cd backend && npm test && npm run test:e2e && npm run lint && npm run build
 Unit specs sit beside the code as `*.spec.ts`; HTTP-level specs are
 `*.e2e-spec.ts` under `test/` and run separately.
 
+## Frontend
+
+```bash
+cd frontend
+cp .env.example .env
+npm install
+npm run dev
+```
+
+A single form: submit an input and render what came back. Start the backend
+first — the client posts to a relative path that the dev server proxies.
+
+Reach the dev server at `http://localhost:5173`. Vite binds IPv6 loopback, so
+`127.0.0.1` will not connect; the backend is the inverse, pinned to IPv4 by
+`HOST`. The two are only both reachable under the name `localhost`.
+
+### Configuration
+
+| Variable | Purpose |
+| --- | --- |
+| `VITE_API_BASE_URL` | Base path the client posts to. `VITE_`-prefixed, so it is inlined into the bundle and visible in the browser. |
+| `DEV_SERVER_PORT` | Port the dev server listens on. |
+| `API_PROXY_PATH` | Request path prefix the dev server proxies. |
+| `API_PROXY_TARGET` | Where it proxies to — the backend's `HOST` and `PORT`. |
+
+Only `VITE_API_BASE_URL` reaches the browser; the other three configure the
+dev server and never ship. So a production build needs `VITE_API_BASE_URL`
+alone — but it does need it, because the value is baked in at build time. All
+four are checked before `npm run dev` serves and `VITE_API_BASE_URL` before
+`npm run build` bundles, so a missing value fails immediately rather than
+shipping the string `undefined` as the API path.
+
+### Checks
+
+```bash
+cd frontend && npm test && npm run lint && npm run build
+```
+
+`npm run build` type-checks as well as bundling. Component specs live in
+`src/__tests__/` and stub the API client, so they need no backend and no `.env`.
+
 ## Design notes
 
 - **Response is wrapped in `data`.** Adding `latency`, `tokens` or `score`
