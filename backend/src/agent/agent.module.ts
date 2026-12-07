@@ -6,5 +6,8 @@ import { hermesClientProvider } from './hermes.provider.js';
 @Module({
   controllers: [AgentController],
   providers: [AgentService, hermesClientProvider],
+  // The suite runner drives runs through the same service, so the one-run-at-
+  // a-time guard inside it covers both callers.
+  exports: [AgentService],
 })
 export class AgentModule {}

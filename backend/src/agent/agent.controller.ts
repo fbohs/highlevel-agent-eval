@@ -15,6 +15,9 @@ import {
   AgentStreamEvent,
   RunAbortedError,
 } from './agent.service.js';
+// A type in a decorated signature has to be a type-only import.
+import type { SseResponse } from '../common/sse.js';
+import { openSseStream } from '../common/sse.js';
 import { RunAgentDto } from './dto/run-agent.dto.js';
 import { AgentModelSummary, agentModelCatalogue } from './models.js';
 import { AgentToolSummary, agentToolCatalogue } from './tools/order-tools.js';
@@ -23,21 +26,6 @@ type StreamFrame =
   | AgentStreamEvent
   | { type: 'run.completed'; data: AgentRunResult }
   | { type: 'run.failed'; statusCode: number; message: string };
-
-// Only the response members this handler touches, so the backend keeps no
-// dependency on express types.
-interface SseResponse {
-  setHeader(name: string, value: string): void;
-  flushHeaders(): void;
-  write(chunk: string): boolean;
-  end(): void;
-  on(event: 'close', listener: () => void): void;
-  readonly writableEnded: boolean;
-}
-
-// Idle comment frames keep intermediaries from timing out a run that is
-// thinking rather than emitting. Hermes keepalives are not forwarded.
-const KEEPALIVE_MS = 15_000;
 
 @Controller('agent')
 export class AgentController {
@@ -68,36 +56,19 @@ export class AgentController {
   // Nest defaults a POST to 201, which it writes before this handler runs.
   @HttpCode(HttpStatus.OK)
   async stream(@Body() dto: RunAgentDto, @Res() res: SseResponse) {
-    res.setHeader('content-type', 'text/event-stream');
-    // `no-transform` stops a proxy compressing — and therefore buffering — us.
-    res.setHeader('cache-control', 'no-cache, no-transform');
-    res.setHeader('connection', 'keep-alive');
-    // nginx buffers proxied responses by default, which defeats the stream.
-    res.setHeader('x-accel-buffering', 'no');
-    res.flushHeaders();
-
-    const gone = new AbortController();
-    res.on('close', () => gone.abort());
-
-    const keepalive = setInterval(() => {
-      if (!res.writableEnded) res.write(': keepalive\n\n');
-    }, KEEPALIVE_MS);
-
-    const send = (frame: StreamFrame) => {
-      if (!res.writableEnded) res.write(`data: ${JSON.stringify(frame)}\n\n`);
-    };
+    const stream = openSseStream(res);
+    const send = (frame: StreamFrame) => stream.send(frame);
 
     try {
       const data = await this.agentService.run(dto, {
-        signal: gone.signal,
+        signal: stream.gone,
         onEvent: send,
       });
       send({ type: 'run.completed', data });
     } catch (error) {
       if (!(error instanceof RunAbortedError)) send(this.toFailure(error));
     } finally {
-      clearInterval(keepalive);
-      if (!res.writableEnded) res.end();
+      stream.close();
     }
   }
 

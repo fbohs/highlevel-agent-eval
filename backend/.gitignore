@@ -19,3 +19,6 @@ npm-debug.log*
 
 # eval tool selection + trajectory written at runtime
 .eval-runtime/
+
+# suite results written at runtime
+.eval-suites/

@@ -9,6 +9,7 @@ import { App } from 'supertest/types.js';
 import { AppModule } from '../src/app.module.js';
 import { AgentRunResult, AgentService } from '../src/agent/agent.service.js';
 import { HERMES_CLIENT } from '../src/agent/hermes.provider.js';
+import { SuiteStore } from '../src/eval/suite.store.js';
 
 const ENDPOINT = '/api/v1/agent/run';
 
@@ -51,7 +52,8 @@ describe('AgentController (e2e)', () => {
   beforeEach(async () => {
     run = vi.fn().mockResolvedValue(RESULT);
 
-    // Both overrides keep the suite off the network and independent of any key.
+    // The overrides keep the suite off the network, off the filesystem and
+    // independent of any key or of a gitignored .env.
     const moduleFixture = await Test.createTestingModule({
       imports: [AppModule],
     })
@@ -59,6 +61,8 @@ describe('AgentController (e2e)', () => {
       .useValue({})
       .overrideProvider(AgentService)
       .useValue({ run })
+      .overrideProvider(SuiteStore)
+      .useValue({})
       .compile();
 
     app = moduleFixture.createNestApplication();

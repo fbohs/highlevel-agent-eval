@@ -92,6 +92,7 @@ export class AgentService {
   private readonly logger = new Logger(AgentService.name);
   private readonly provider: string;
   private readonly stateDir: string;
+  private tail: Promise<void> = Promise.resolve();
 
   constructor(
     @Inject(HERMES_CLIENT) private readonly client: HermesRunsClient,
@@ -105,9 +106,43 @@ export class AgentService {
     dto: RunAgentDto,
     options: AgentRunOptions = {},
   ): Promise<AgentRunResult> {
-    const runId = randomUUID();
+    // Validated before queueing, so a bad request is still rejected
+    // immediately rather than waiting behind a suite.
     const model = this.resolveModel(dto.model);
     const toolsSelected = this.resolveTools(dto.tools);
+
+    return this.serialise(() =>
+      this.runExclusive(dto, model, toolsSelected, options),
+    );
+  }
+
+  // selection.json holds one selection at a time and the MCP server reads it
+  // at the moment a tool is called, so two runs in flight would scope each
+  // other's tools — silently, and with a plausible-looking answer either way.
+  // A suite drives dozens of runs through here while the single-run UI stays
+  // live, so the guard belongs on this side rather than in each caller.
+  private serialise<T>(work: () => Promise<T>): Promise<T> {
+    const mine = this.tail.then(work, work);
+    this.tail = mine.then(
+      () => undefined,
+      () => undefined,
+    );
+
+    return mine;
+  }
+
+  private async runExclusive(
+    dto: RunAgentDto,
+    model: AgentModel,
+    toolsSelected: string[],
+    options: AgentRunOptions,
+  ): Promise<AgentRunResult> {
+    // The caller may have left while this run sat in the queue.
+    if (options.signal?.aborted) {
+      throw new RunAbortedError('the caller disconnected');
+    }
+
+    const runId = randomUUID();
     const deadline = AbortSignal.timeout(DEADLINE_MS);
     const startedAt = Date.now();
 
