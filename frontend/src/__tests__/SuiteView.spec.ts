@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import SuiteView from '../views/SuiteView.vue'
-import type { AgentRunResult } from '@/api/client'
+import { fetchSkills, type AgentRunResult } from '@/api/client'
 import {
   fetchEvalConfigs,
   fetchEvalTasks,
@@ -16,6 +16,12 @@ import {
   type SuiteStreamEvent,
   type SuiteSummary,
 } from '@/api/eval'
+
+vi.mock('@/api/client', () => ({
+  fetchSkills: vi.fn<typeof fetchSkills>(() =>
+    Promise.resolve([{ id: 'order-ledger-conventions', label: 'Order ledger conventions' }]),
+  ),
+}))
 
 vi.mock('@/api/eval', () => ({
   fetchEvalTasks: vi.fn<typeof fetchEvalTasks>(),
@@ -46,12 +52,14 @@ const CONFIGS: EvalConfig[] = [
     label: 'Opus 5 · both tools',
     model: 'claude-opus-5',
     tools: ['get_order', 'calculator'],
+    skills: [],
   },
   {
-    id: 'haiku-both-tools',
-    label: 'Haiku 4.5 · both tools',
+    id: 'haiku-both-tools-skills',
+    label: 'Haiku 4.5 · both tools · skills',
     model: 'claude-haiku-4-5',
     tools: ['get_order', 'calculator'],
+    skills: ['order-ledger-conventions'],
   },
 ]
 
@@ -59,6 +67,7 @@ const result = (overrides: Partial<AgentRunResult> = {}): AgentRunResult => ({
   output: 'Order A100 is shipped.',
   model: 'claude-opus-5',
   toolsSelected: ['get_order', 'calculator'],
+  skillsSelected: [],
   toolsCalled: ['get_order'],
   toolEvents: [{ tool: 'get_order', builtIn: false, durationMs: 12, isError: false }],
   evalToolCalls: [
@@ -79,6 +88,9 @@ const result = (overrides: Partial<AgentRunResult> = {}): AgentRunResult => ({
   ...overrides,
 })
 
+const skillsOf = (configId: string) =>
+  CONFIGS.find((config) => config.id === configId)?.skills ?? []
+
 const passed = (taskId: string, configId: string): SuiteRun => ({
   configId,
   taskId,
@@ -89,7 +101,7 @@ const passed = (taskId: string, configId: string): SuiteRun => ({
     { kind: 'mustUse', expected: 'get_order', observed: 'get_order', pass: true },
   ],
   error: null,
-  result: result(),
+  result: result({ skillsSelected: [...skillsOf(configId)] }),
 })
 
 const failed = (taskId: string, configId: string): SuiteRun => ({
@@ -102,7 +114,11 @@ const failed = (taskId: string, configId: string): SuiteRun => ({
     { kind: 'noTools', expected: 'no tool calls', observed: 'web_search', pass: false },
   ],
   error: null,
-  result: result({ output: 'I am not sure.', toolsCalled: ['web_search'] }),
+  result: result({
+    output: 'I am not sure.',
+    toolsCalled: ['web_search'],
+    skillsSelected: [...skillsOf(configId)],
+  }),
 })
 
 const SUITE: Suite = {
@@ -117,11 +133,11 @@ const SUITE: Suite = {
 }
 
 const FIRST = passed('order-status', 'opus-both-tools')
-const LAST = failed('no-tool-knowledge', 'haiku-both-tools')
+const LAST = failed('no-tool-knowledge', 'haiku-both-tools-skills')
 
 const RUNS: SuiteRun[] = [
   FIRST,
-  passed('order-status', 'haiku-both-tools'),
+  passed('order-status', 'haiku-both-tools-skills'),
   passed('no-tool-knowledge', 'opus-both-tools'),
   LAST,
 ]
@@ -140,7 +156,7 @@ const SUMMARY: SuiteSummary = {
       medianCompletionTokens: 42,
     },
     {
-      configId: 'haiku-both-tools',
+      configId: 'haiku-both-tools-skills',
       passed: 1,
       failed: 1,
       errors: 0,
@@ -154,7 +170,7 @@ const SUMMARY: SuiteSummary = {
   comparisons: [
     {
       a: 'opus-both-tools',
-      b: 'haiku-both-tools',
+      b: 'haiku-both-tools-skills',
       wins: 1,
       losses: 0,
       ties: 1,
@@ -180,8 +196,9 @@ const replay = (...events: SuiteStreamEvent[]) =>
     }
   })
 
+// Two configurations and one skill.
 const ready = (wrapper: ReturnType<typeof mount>) =>
-  vi.waitFor(() => expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(2))
+  vi.waitFor(() => expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(3))
 
 describe('SuiteView', () => {
   beforeEach(() => {
@@ -196,24 +213,48 @@ describe('SuiteView', () => {
     const wrapper = mount(SuiteView)
     await ready(wrapper)
 
-    expect(wrapper.findAll('fieldset label').map((label) => label.text())).toEqual([
-      'Opus 5 · both tools',
-      'Haiku 4.5 · both tools',
-    ])
+    const labels = wrapper.findAll('fieldset label').map((label) => label.text())
+
+    expect(labels[0]).toContain('Opus 5 · both tools')
+    expect(labels[1]).toContain('Haiku 4.5 · both tools · skills')
+    // Paired arms differ in one axis, and which one is not readable off a
+    // label, so the picker spells all three out.
+    expect(labels[0]).toContain('tools: get_order, calculator · skills: none')
+    expect(labels[1]).toContain('skills: order-ledger-conventions')
+
     for (const box of wrapper.findAll<HTMLInputElement>('input[type="checkbox"]')) {
       expect(box.element.checked).toBe(true)
     }
+  })
+
+  it('narrows which skills a skills-on arm exposes', async () => {
+    replay({ type: 'suite.completed', ...completed })
+
+    const wrapper = mount(SuiteView)
+    await ready(wrapper)
+
+    // Taking the skill out of every arm is how you see what it was worth: the
+    // pair becomes identical and the statistics say nothing separated them.
+    await wrapper.get('input[value="order-ledger-conventions"]').setValue(false)
+    await wrapper.get('form').trigger('submit')
+
+    expect(vi.mocked(streamSuite)).toHaveBeenCalledWith(
+      expect.objectContaining({ skills: [] }),
+      expect.any(Function),
+      expect.any(AbortSignal),
+    )
   })
 
   it('shows how many runs the current selection would cost', async () => {
     const wrapper = mount(SuiteView)
     await ready(wrapper)
 
-    // Two configurations, two tasks, three repeats.
-    expect(wrapper.get('button[type="submit"]').text()).toBe('Run 12 runs')
-
-    await wrapper.get('input[type="number"]').setValue(1)
+    // Two configurations, two tasks, one repeat. Repeats default to one: the
+    // comparison is paired over tasks, so repeating a task cannot sharpen it.
     expect(wrapper.get('button[type="submit"]').text()).toBe('Run 4 runs')
+
+    await wrapper.get('input[type="number"]').setValue(3)
+    expect(wrapper.get('button[type="submit"]').text()).toBe('Run 12 runs')
   })
 
   it('sends the selected configurations and repeat count', async () => {
@@ -222,12 +263,16 @@ describe('SuiteView', () => {
     const wrapper = mount(SuiteView)
     await ready(wrapper)
 
-    await wrapper.get('input[value="haiku-both-tools"]').setValue(false)
+    await wrapper.get('input[value="haiku-both-tools-skills"]').setValue(false)
     await wrapper.get('input[type="number"]').setValue(2)
     await wrapper.get('form').trigger('submit')
 
     expect(vi.mocked(streamSuite)).toHaveBeenCalledWith(
-      { configs: ['opus-both-tools'], repeats: 2 },
+      {
+        configs: ['opus-both-tools'],
+        skills: ['order-ledger-conventions'],
+        repeats: 2,
+      },
       expect.any(Function),
       expect.any(AbortSignal),
     )
@@ -277,6 +322,10 @@ describe('SuiteView', () => {
     expect(panel).toContain('34% – 100%')
     expect(panel).toContain('No verdict')
     expect(panel).toContain('Only 1 tasks separated them.')
+    // Which arm had skills is the whole point of a paired skills comparison,
+    // and the arm labels are not a contract.
+    expect(panel).toContain('order-ledger-conventions')
+    expect(panel).toContain('off')
   })
 
   it('opens a failing run and names the check that failed', async () => {
@@ -297,6 +346,7 @@ describe('SuiteView', () => {
     expect(inspector.text()).toContain('web_search')
     // And the trace underneath, so "what did it do" is answerable too.
     expect(inspector.find('.trace').exists()).toBe(true)
+    expect(inspector.text()).toContain('Skills offered')
   })
 
   it('shows the tool arguments the MCP server saw for the opened run', async () => {

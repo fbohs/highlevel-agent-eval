@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { fetchSkills, type AgentTool } from '@/api/client'
 import {
   fetchEvalConfigs,
   fetchEvalTasks,
@@ -20,7 +21,12 @@ import SuiteMatrix from '@/components/SuiteMatrix.vue'
 const tasks = ref<EvalTask[]>([])
 const configs = ref<EvalConfig[]>([])
 const selectedConfigs = ref<string[]>([])
-const repeats = ref(3)
+const skills = ref<AgentTool[]>([])
+// All of them: an arm declares whether it has skills, and this only narrows
+// what "has skills" means. Unchecking one takes it out of every arm, which is
+// how you see what that skill was worth.
+const selectedSkills = ref<string[]>([])
+const repeats = ref(1)
 
 const loading = ref(false)
 const suite = ref<Suite | null>(null)
@@ -35,11 +41,17 @@ let inFlight: AbortController | null = null
 
 onMounted(async () => {
   try {
-    const [loadedTasks, loadedConfigs] = await Promise.all([fetchEvalTasks(), fetchEvalConfigs()])
+    const [loadedTasks, loadedConfigs, loadedSkills] = await Promise.all([
+      fetchEvalTasks(),
+      fetchEvalConfigs(),
+      fetchSkills(),
+    ])
 
     tasks.value = loadedTasks
     configs.value = loadedConfigs
     selectedConfigs.value = loadedConfigs.map((config) => config.id)
+    skills.value = loadedSkills
+    selectedSkills.value = loadedSkills.map((skill) => skill.id)
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Could not load the eval catalogues'
   }
@@ -68,8 +80,20 @@ const shownTasks = computed(() =>
 
 const shownConfigs = computed(() => {
   const ids = suite.value ? suite.value.configIds : selectedConfigs.value
-  return ids.flatMap((id) => configs.value.filter((config) => config.id === id))
+  const shown = ids.flatMap((id) => configs.value.filter((config) => config.id === id))
+
+  // A suite may have narrowed an arm's skills, and only the runs know which
+  // ones it actually got. Reporting the catalogue's declaration instead would
+  // caption a comparison with a skill that was never in play.
+  return suite.value
+    ? shown.map((config) => ({ ...config, skills: ranWith(config.id) ?? config.skills }))
+    : shown
 })
+
+function ranWith(configId: string): string[] | null {
+  const run = runs.value.find((item) => item.configId === configId && item.result)
+  return run?.result?.skillsSelected ?? null
+}
 
 const taskOf = (run: SuiteRun) => tasks.value.find((task) => task.id === run.taskId) ?? null
 const configOf = (run: SuiteRun) =>
@@ -88,7 +112,11 @@ async function start() {
 
   try {
     await streamSuite(
-      { configs: selectedConfigs.value, repeats: repeats.value },
+      {
+        configs: selectedConfigs.value,
+        skills: selectedSkills.value,
+        repeats: repeats.value,
+      },
       (event) => {
         switch (event.type) {
           case 'suite.started':
@@ -156,7 +184,26 @@ async function open(id: string) {
         <label v-for="config in configs" :key="config.id" class="config">
           <input v-model="selectedConfigs" type="checkbox" :value="config.id" />
           {{ config.label }}
+          <!-- The three axes spelled out: paired arms differ in one of them,
+               and a label alone does not say which. -->
+          <span class="axes">
+            {{ config.model }} · tools: {{ config.tools.join(', ') || 'none' }} · skills:
+            {{ config.skills.join(', ') || 'none' }}
+          </span>
         </label>
+      </fieldset>
+
+      <fieldset :disabled="!skills.length || loading">
+        <legend>Skills</legend>
+        <label v-for="skill in skills" :key="skill.id" class="config">
+          <input v-model="selectedSkills" type="checkbox" :value="skill.id" />
+          {{ skill.label }}
+        </label>
+        <p class="aside">
+          Which skills a skills-on arm exposes. Arms without skills stay off either way, so the
+          paired comparison keeps its one difference. Unchecking every skill makes each pair
+          identical, and the statistics will say nothing separated them.
+        </p>
       </fieldset>
 
       <label class="repeats">
@@ -262,6 +309,19 @@ label {
   justify-content: start;
   align-items: center;
   gap: 0.5rem;
+}
+
+.axes {
+  font-size: 0.75rem;
+  color: #71717a;
+  font-family: ui-monospace, monospace;
+}
+
+.aside {
+  margin: 0.375rem 0 0;
+  font-size: 0.75rem;
+  color: #71717a;
+  max-width: 34rem;
 }
 
 input,

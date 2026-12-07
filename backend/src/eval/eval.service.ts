@@ -43,7 +43,11 @@ export class EvalService {
     dto: RunSuiteDto,
     options: RunSuiteOptions = {},
   ): Promise<ScoredSuite> {
-    const configs = this.resolveConfigs(dto.configs);
+    // Narrowed before the suite records its arms, so a suite file says what
+    // actually ran rather than what the catalogue declares.
+    const configs = this.resolveConfigs(dto.configs).map((config) =>
+      narrowSkills(config, dto.skills),
+    );
     const tasks = this.resolveTasks(dto.tasks);
     const repeats = dto.repeats ?? DEFAULT_REPEATS;
 
@@ -124,6 +128,7 @@ export class EvalService {
           input: task.input,
           model: config.model,
           tools: [...config.tools],
+          skills: [...config.skills],
         },
         { signal },
       );
@@ -186,6 +191,21 @@ export class EvalService {
       return task;
     });
   }
+}
+
+// An arm declares whether it has skills; a suite may narrow which ones. The
+// intersection keeps both honest: a skills-off arm cannot be turned on from
+// here, and an arm cannot expose a skill the suite excluded.
+function narrowSkills(
+  config: EvalConfig,
+  allowed: readonly string[] | undefined,
+): EvalConfig {
+  if (!allowed) return config;
+
+  const skills = config.skills.filter((id) => allowed.includes(id));
+  return skills.length === config.skills.length
+    ? config
+    : { ...config, skills };
 }
 
 // Repeats outermost: a suite abandoned part way still holds a complete pass

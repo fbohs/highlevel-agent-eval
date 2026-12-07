@@ -12,9 +12,11 @@ Validation here is `class-validator` DTOs through `ValidationPipe`, configured w
 
 `src/main.ts` creates the app, mounts it under `API_PREFIX` and listens on `HOST`:`PORT` — all three read with `getOrThrow`, so a missing one fails at boot. `src/app.module.ts` is the root module that imports the others; it has no controllers or providers of its own.
 
-`src/agent/` is one run: `GET agent/models`, `GET agent/tools`, `POST agent/run` and `POST agent/run/stream`. `AgentService.run()` drives the local Hermes harness through `hermes-runs.ts` and returns the answer plus everything the run did. Runs are serialised inside the service — Hermes reads the per-run tool selection from a single file, so two in flight would scope each other's tools.
+`src/agent/` is one run: `GET agent/models`, `GET agent/tools`, `GET agent/skills`, `POST agent/run` and `POST agent/run/stream`. `AgentService.run()` drives the local Hermes harness through `hermes-runs.ts` and returns the answer plus everything the run did. Runs are serialised inside the service — Hermes reads the per-run tool selection from a single file, and the run's skills setting from Hermes' own `config.yaml`, so two in flight would scope each other's tools and skills.
 
-`src/eval/` is the evaluation on top: `tasks.ts` (the dataset and its assertions), `configs.ts` (the model/tool pairs being compared), `score.ts` (pure, deterministic grading), `stats.ts` (Wilson intervals and a paired sign test), `suite.store.ts` (one JSON file per suite) and the runner behind `POST eval/suites/stream`.
+`src/agent/skills.ts` is the skills axis: the catalogue, and `publishSkills`, which patches four keys in `~/.hermes/config.yaml` before each run. It edits lines rather than round-tripping the document — see gotcha 17 — and backs the original up once. A run that called `skill_manage` is refused rather than scored, because the skill it may have written is cross-run state.
+
+`src/eval/` is the evaluation on top: `tasks.ts` (the dataset and its assertions), `configs.ts` (the model/tool/skill arms being compared), `score.ts` (pure, deterministic grading), `stats.ts` (Wilson intervals and a paired sign test), `suite.store.ts` (one JSON file per suite) and the runner behind `POST eval/suites/stream`.
 
 `src/common/sse.ts` owns the streaming response plumbing for both streaming routes. A streaming route still needs its own `@HttpCode(HttpStatus.OK)`: Nest assigns a POST's status before the handler body runs, and `@Res()` does not opt out of that.
 

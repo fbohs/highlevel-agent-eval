@@ -371,12 +371,109 @@ looks like to the grader *before* the grader reads it. `toolsCalled` answers
 
 ---
 
+## 15. An explicit `platform_toolsets` row is what makes `noTools` mean anything
+
+**Symptom.** None, which is the problem. Runs complete, answers look right, and
+`noTools` tasks pass — while the agent has a full desktop toolset it was never
+supposed to have.
+
+**Cause.** `platform_toolsets.api_server` was required for this project and
+documented nowhere: not the README, not here, not
+`eval-tools-mcp/README.md`. Without the row the platform falls back to its
+`hermes-api-server` preset, so terminal, file, browser, skills and memory are
+all available alongside our two MCP tools. Every `noTools` task is then scored
+against an agent that had everything, and a `mustUse` task can be satisfied by
+a built-in doing the work instead.
+
+**Fix.** The row is now documented in the gateway section of the root README,
+with the reason, next to the other three keys.
+
+**Also worth knowing.** An explicit list is taken literally.
+`_explicit_toolsets` (`tools/toolsets.py`) enables the named keys only and does
+no composite expansion, so `[eval_tools]` really is two tools and nothing else
+— and anything else you want, the skills toolset included, has to be named.
+
+**Lesson.** A setting whose absence produces no error and a plausible result is
+the one most worth writing down. We had three of those documented and a fourth
+that nobody had noticed was load-bearing.
+
+---
+
+## 16. Enabling skills imports whatever the host happens to have installed
+
+**Symptom.** Turning the `skills` toolset on for the eval put **44 unrelated
+skills** into the agent's system-prompt index — `apple-notes`, `manim-video`,
+`systematic-debugging` — along with 4,268 extra prompt tokens. The axis would
+have been measuring the host's skill library, not the fixture under test.
+
+**Cause.** The skill index is the union of every skill directory, and
+`~/.hermes/skills` is not relocatable: `get_skills_dir()` is
+`HERMES_HOME/skills` (`hermes_constants.py`) with no config key to point it
+elsewhere. Adding `skills.external_dirs` adds the fixture; it does not replace
+anything.
+
+**Fix.** `skills.platform_disabled.api_server`, listing every name found under
+`~/.hermes/skills`, recomputed on each write so it cannot go stale. Scoped to
+the eval platform, so the host's CLI and messaging sessions keep their skills.
+Measured: 44 skills and 11,459 prompt tokens down to 1 and 7,191.
+
+**The useful half.** The same row suppresses an **external-dir** skill by name,
+verified on the live harness. Hermes indexes an external directory whole, so
+this is the only thing that makes a selection narrower than the whole fixture
+directory real rather than merely recorded — which is what lets the suite offer
+per-skill checkboxes that actually do something.
+
+**What cannot be fixed.** `ESSENTIAL_SKILLS` are exempt from
+`platform_disabled`, so `hermes-agent` stays in the index whatever you do. It
+is irrelevant to these tasks, but it is not zero.
+
+**Lesson.** "Enable the subsystem" and "enable my fixture" are different
+things. Check what else came through the door.
+
+---
+
+## 17. A YAML round-trip is not a safe way to patch someone's config
+
+**Symptom.** Changing four keys in `~/.hermes/config.yaml` rewrote **1,431 of
+its 2,122 lines.** The file still parsed, Hermes still worked, and nothing
+complained.
+
+**Cause.** `yaml`'s `parseDocument` → `toString` is comment-preserving but not
+layout-preserving. On a file that is mostly commented defaults it collapses the
+two-space gutter before a trailing comment, drops blank lines between blocks,
+reprints `[a, b]` as `[ a, b ]`, and — worst — re-indents a standalone
+column-0 comment block into the mapping above it, so a block documenting the
+next section reads as documenting the previous key.
+
+**Fix.** Patch lines, not documents (`src/agent/skills.ts`). Find a key by
+walking the path within each parent's block — `api_server` appears twice in
+that file under different parents — replace only the contiguous `- ` items
+under it, and insert a missing key directly beneath its parent so no existing
+line moves. The resulting diff is exactly the keys changed, and a test pins
+that by asserting the whole set of changed lines.
+
+**Lesson.** For a config you do not own, "it still parses" is not the bar. A
+1,400-line diff is indistinguishable from vandalism in a `git diff`, and the
+comment that moved is the one someone will read next year and believe.
+
+---
+
 ## Repo-specific
 
-- **Restarting the gateway** is required after editing `~/.hermes/config.yaml` —
-  MCP servers are discovered at startup. `hermes gateway restart` drains
-  in-flight runs first. A config backup from this work is at
-  `~/.hermes/config.yaml.bak.20261206-171918`.
+- **Restarting the gateway** is required after editing the `mcp_servers` block
+  of `~/.hermes/config.yaml` — MCP servers are discovered at startup.
+  `hermes gateway restart` drains in-flight runs first. It is **not** required
+  for `tools.tool_search`, `platform_toolsets` or the `skills` block: those are
+  re-read per turn, and `config_cache_version` folds a content digest in for
+  files younger than two seconds, specifically so a same-second same-size
+  rewrite is not served from cache. Verified empirically before the per-run
+  config write was built on it.
+- **`~/.hermes/config.yaml.eval-backup`** is the config as it was before this
+  project first wrote to it. `AgentService` copies it once, on the first write,
+  and never refreshes it — refreshed per write it would only ever be a copy of
+  our own last patch. (An earlier note here pointed at
+  `config.yaml.bak.20261206-171918`; that file is gone, which is the reason the
+  backup is taken by the code now rather than by hand.)
 - **`EVAL_TOOLS_STATE_DIR`** must be the same absolute path in `backend/.env`
   and in the `mcp_servers.eval_tools.env` block of `~/.hermes/config.yaml`.
   Hermes spawns the MCP server with its own working directory, so a relative

@@ -32,11 +32,13 @@ export type EvalTaskSummary = Omit<EvalTask, 'expect'> & {
 // sign test over the tasks where two configurations differed, so fewer than six
 // differing tasks cannot reach p < 0.05 even on a clean sweep, and ten are
 // needed before a 9-1 split resolves. That floor applies per axis as well as
-// overall: six of these need the calculator, so dropping that tool is a
-// difference the suite can actually resolve rather than only hint at.
+// overall: six of these need the calculator, and six need the skill, so
+// dropping either is a difference the suite can actually resolve rather than
+// only hint at. Two skill tasks would have had a floor of p = 0.5.
 //
 // Fixtures live in eval-tools-mcp/server.mjs: A100 shipped 49.50, A200 pending
-// 120, A300 cancelled 15.
+// 120, A300 cancelled 15. The ledger and refund conventions the last six tasks
+// turn on live in eval-skills/order-ledger-conventions/SKILL.md.
 export const EVAL_TASKS: readonly EvalTask[] = [
   {
     id: 'order-status',
@@ -126,6 +128,52 @@ export const EVAL_TASKS: readonly EvalTask[] = [
     label: 'Reverse a word without a tool',
     input: 'Write the word "evaluation" backwards.',
     expect: { contains: ['noitaulave'], noTools: true },
+  },
+  // The six skills tasks. Every answer below depends on a convention stated
+  // only in the fixture skill — the reference layout and status letters, the
+  // 6.40 restocking fee, the 10% retained handling share. None of it is
+  // derivable from an order record, so a configuration without the skill
+  // cannot reason its way to a pass: that is what makes the axis measure the
+  // skill rather than the model.
+  {
+    id: 'ledger-ref-shipped',
+    label: 'Ledger reference, shipped',
+    input: 'What is the ledger reference for order A100?',
+    expect: { contains: ['HL-S-100-4950'], mustUse: ['get_order'] },
+  },
+  {
+    id: 'ledger-ref-pending',
+    label: 'Ledger reference, pending',
+    input: 'Give me the ledger reference for order A200.',
+    expect: { contains: ['HL-P-200-12000'], mustUse: ['get_order'] },
+  },
+  {
+    id: 'ledger-ref-cancelled',
+    label: 'Ledger reference, cancelled',
+    input: 'What ledger reference does order A300 have?',
+    expect: { contains: ['HL-X-300-1500'], mustUse: ['get_order'] },
+  },
+  {
+    id: 'refund-shipped',
+    label: 'Refund on a shipped order',
+    // 49.50 - 6.40 = 43.10, then x0.9. A configuration without the skill
+    // answers the order total, which no `contains` alternative accepts. There
+    // is deliberately no `notContains` on the total: a correct answer may well
+    // show its working.
+    input: 'How much do we refund on order A100?',
+    expect: { contains: ['38.79'], mustUse: ['get_order', 'calculator'] },
+  },
+  {
+    id: 'refund-pending',
+    label: 'Refund on a pending order',
+    input: 'How much do we refund on order A200?',
+    expect: { contains: ['102.24'], mustUse: ['get_order', 'calculator'] },
+  },
+  {
+    id: 'refund-combined',
+    label: 'Combined refund on two orders',
+    input: 'What is the combined refund on orders A100 and A200 together?',
+    expect: { contains: ['141.03'], mustUse: ['get_order', 'calculator'] },
   },
 ];
 

@@ -17,6 +17,7 @@ const RESULT: AgentRunResult = {
   output: 'The combined total is 169.5.',
   model: 'claude-opus-5',
   toolsSelected: ['get_order', 'calculator'],
+  skillsSelected: [],
   toolsCalled: ['get_order', 'calculator'],
   toolEvents: [
     { tool: 'get_order', builtIn: false, durationMs: 5, isError: false },
@@ -116,6 +117,37 @@ describe('AgentController (e2e)', () => {
       { id: 'calculator', label: 'Calculator' },
     ]);
   });
+
+  it('serves the skill catalogue', async () => {
+    const response = await request(app.getHttpServer())
+      .get('/api/v1/agent/skills')
+      .expect(200);
+
+    expect(response.body.data).toEqual([
+      { id: 'order-ledger-conventions', label: 'Order ledger conventions' },
+    ]);
+  });
+
+  it('forwards a skill selection', async () => {
+    await request(app.getHttpServer())
+      .post(ENDPOINT)
+      .send({
+        input: 'ledger ref for A100?',
+        skills: ['order-ledger-conventions'],
+      })
+      .expect(200);
+
+    expect(run).toHaveBeenCalledWith({
+      input: 'ledger ref for A100?',
+      skills: ['order-ledger-conventions'],
+    });
+  });
+
+  it('rejects a skill outside the catalogue', () =>
+    request(app.getHttpServer())
+      .post(ENDPOINT)
+      .send({ input: 'hello', skills: ['make-me-a-sandwich'] })
+      .expect(400));
 
   it('forwards a narrowed tool selection', async () => {
     await request(app.getHttpServer())
