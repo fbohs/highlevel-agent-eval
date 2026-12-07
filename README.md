@@ -14,9 +14,11 @@ the dataset, the scoring, the runner, the statistics and the UI around it.
 | `backend/` | API that accepts a run request and returns a result. |
 | `frontend/` | Client that submits a run and renders the result. |
 | `DESIGN.md` | Architecture and the reasoning behind each key decision. |
+| `RESULTS.md` | One real experiment: memory off against memory on, 24 runs. |
 | `LIMITS.md` | What the system cannot do, cannot tell you, or gets wrong. |
 | `COSTS.md` | Measured cost per run and per suite, and the levers. |
 | `GOTCHAS.md` | Harness traps found while building this, symptom → cause → fix. |
+| `results/suites/` | The 24 suites every measured figure is derived from. |
 
 This file is the operator's manual: how to configure it and what each endpoint
 does. Start with `DESIGN.md` for why it is shaped this way.

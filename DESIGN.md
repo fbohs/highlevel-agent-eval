@@ -4,8 +4,9 @@ How this system is put together and why. `README.md` is the operator's manual â€
 how to configure and run it. This document is the reasoning behind the shape.
 
 Companion documents: [`LIMITS.md`](./LIMITS.md) for what the system cannot do,
-[`COSTS.md`](./COSTS.md) for what it costs to run, [`GOTCHAS.md`](./GOTCHAS.md)
-for the harness traps that forced several of the decisions below.
+[`COSTS.md`](./COSTS.md) for what it costs to run, [`RESULTS.md`](./RESULTS.md)
+for one experiment run end to end on it, [`GOTCHAS.md`](./GOTCHAS.md) for the
+harness traps that forced several of the decisions below.
 
 ## The problem
 

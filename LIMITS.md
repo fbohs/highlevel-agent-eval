@@ -5,8 +5,9 @@ bites first. Everything here is a limit of the design as built, not a TODO list
 — where a limit has a cheap fix, the fix is named.
 
 Companion documents: [`DESIGN.md`](./DESIGN.md) for why the system is shaped
-this way, [`COSTS.md`](./COSTS.md) for what it costs, [`GOTCHAS.md`](./GOTCHAS.md)
-for the harness behaviours behind several of these.
+this way, [`COSTS.md`](./COSTS.md) for what it costs, [`RESULTS.md`](./RESULTS.md)
+for one experiment run on it and what that one cannot establish,
+[`GOTCHAS.md`](./GOTCHAS.md) for the harness behaviours behind several of these.
 
 ## 1. What the statistics cannot resolve
 
