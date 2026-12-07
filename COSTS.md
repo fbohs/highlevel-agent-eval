@@ -1,11 +1,18 @@
 # Approximate costs
 
 What it costs to run this system, measured rather than guessed. Every figure in
-the "measured" tables below comes from the 219 runs with recorded `usage` in
-`backend/.eval-suites/` — 13 suites run against the live Hermes harness, the
-last of which is the 24-run memory suite described below.
+the "measured" tables below comes from the 421 runs with recorded `usage` in
+[`results/suites/`](./results/suites) — 24 suites run against the live Hermes
+harness, every one of them committed so that any figure here can be recomputed
+from the raw records rather than taken on trust.
 
-Companion documents: [`DESIGN.md`](./DESIGN.md), [`LIMITS.md`](./LIMITS.md).
+That directory is a snapshot, not the live one. The app writes suites to
+`EVAL_SUITES_DIR` (`backend/.eval-suites/`, gitignored, because a working
+directory the app writes to should not dirty the tree on every run); the
+snapshot is copied from it deliberately.
+
+Companion documents: [`DESIGN.md`](./DESIGN.md), [`LIMITS.md`](./LIMITS.md),
+[`RESULTS.md`](./RESULTS.md).
 
 ## Where the money goes
 
@@ -127,13 +134,18 @@ Then:
 | └ its Haiku half only | 12 | **$0.027** | ~21 s |
 | One arm, one task (smoke test) | 1 | **<$0.05** | ~5 s |
 
-The axis row is measured exactly, not composed — it is suite
-`46f8210c-86c4-4bc0-9b0a-a4d624bdc9f3`, run under the earlier arm shape, which
-paired a memory-on arm against a memory-off one inside a single suite. The same
-24 runs now take **two suites** of 12, which costs the same and takes the same
-time; what is lost is the statistic, since the sign test cannot pair across
-suites. It remains the cheapest useful thing in this document: 6/6 against 0/6
-on both models for eighteen cents and under a minute.
+The axis row is measured exactly, not composed, and it has now been measured
+twice. Suite `46f8210c-86c4-4bc0-9b0a-a4d624bdc9f3` ran it under the earlier
+arm shape, pairing a memory-on arm against a memory-off one inside a single
+suite. Suites `ee0085b1…` and `341841fa…` ran the same comparison under the
+current shape, as two suites of 12 — **$0.0958 + $0.0911 = $0.1869, 35.0 s +
+23.1 s = 58.1 s**, against $0.186 and 57.7 s for the single suite. Splitting it
+costs the same and takes the same time; what is lost is the statistic, since
+the sign test cannot pair across suites.
+
+It remains the cheapest useful thing in this document: 0/6 against 6/6 on both
+models for nineteen cents and under a minute. Written up in
+[`RESULTS.md`](./RESULTS.md).
 
 Wall clock is sequential by construction — the tool selection is a single slot,
 so runs cannot overlap. Measured throughput across the recorded suites is
