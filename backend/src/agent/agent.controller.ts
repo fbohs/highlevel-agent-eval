@@ -19,6 +19,7 @@ import {
 import type { SseResponse } from '../common/sse.js';
 import { openSseStream } from '../common/sse.js';
 import { RunAgentDto } from './dto/run-agent.dto.js';
+import { AgentMemorySummary, agentMemoryCatalogue } from './memory.js';
 import { AgentModelSummary, agentModelCatalogue } from './models.js';
 import { AgentSkillSummary, agentSkillCatalogue } from './skills.js';
 import { AgentToolSummary, agentToolCatalogue } from './tools/order-tools.js';
@@ -47,6 +48,11 @@ export class AgentController {
   @Get('skills')
   skills(): { data: AgentSkillSummary[] } {
     return { data: agentSkillCatalogue() };
+  }
+
+  @Get('memories')
+  memories(): { data: AgentMemorySummary[] } {
+    return { data: agentMemoryCatalogue() };
   }
 
   @Post('run')

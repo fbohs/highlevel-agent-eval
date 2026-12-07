@@ -1,4 +1,5 @@
 import { AgentRunResult } from '../agent/agent.service.js';
+import { EvalConfig } from './configs.js';
 import { CheckResult } from './score.js';
 
 // `error` is not `failed`: an unscorable run (a bridged run, a timeout, an
@@ -23,6 +24,11 @@ export interface Suite {
   id: string;
   createdAt: string;
   completedAt: string | null;
+  // The arms in full, because they are built per request rather than picked
+  // from a catalogue: without them a stored suite could not say what it ran.
+  // Absent on suites written before the arms became ad hoc, so a reader has to
+  // fall back to `configIds`.
+  configs?: EvalConfig[];
   configIds: string[];
   taskIds: string[];
   repeats: number;
@@ -35,6 +41,7 @@ export interface SuiteIndexEntry {
   id: string;
   createdAt: string;
   completedAt: string | null;
+  configs?: EvalConfig[];
   configIds: string[];
   taskIds: string[];
   repeats: number;

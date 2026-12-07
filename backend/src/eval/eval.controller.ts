@@ -14,7 +14,6 @@ import {
 import { describeHttpError } from '../common/http-error.js';
 import type { SseResponse } from '../common/sse.js';
 import { openSseStream } from '../common/sse.js';
-import { EvalConfigSummary, evalConfigCatalogue } from './configs.js';
 import { RunSuiteDto } from './dto/run-suite.dto.js';
 import { EvalService, ScoredSuite, SuiteStreamEvent } from './eval.service.js';
 import { SuiteIndexEntry } from './suite.js';
@@ -33,11 +32,6 @@ export class EvalController {
   @Get('tasks')
   tasks(): { data: EvalTaskSummary[] } {
     return { data: evalTaskCatalogue() };
-  }
-
-  @Get('configs')
-  configs(): { data: EvalConfigSummary[] } {
-    return { data: evalConfigCatalogue() };
   }
 
   @Get('suites')

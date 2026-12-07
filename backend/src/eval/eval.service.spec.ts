@@ -14,7 +14,7 @@ import { SuiteStore } from './suite.store.js';
 import { findEvalTask } from './tasks.js';
 
 const TASKS = ['order-status', 'no-tool-knowledge'];
-const CONFIGS = ['opus-both-tools', 'haiku-both-tools'];
+const MODELS = ['claude-opus-5', 'claude-haiku-4-5'];
 
 // Keyed on the task input, so the stub answers whatever the suite actually asks.
 const ANSWERS: Record<string, { output: string; toolsCalled: string[] }> = {
@@ -39,6 +39,7 @@ function result(dto: RunAgentDto): AgentRunResult {
     model: dto.model ?? 'claude-opus-5',
     toolsSelected: dto.tools ?? [],
     skillsSelected: dto.skills ?? [],
+    memoriesSelected: dto.memories ?? [],
     toolEvents: [],
     evalToolCalls: [],
     runId: `run-${dto.model}-${dto.input.slice(0, 8)}`,
@@ -61,7 +62,7 @@ function setup() {
   return { run, store, service: new EvalService(agent, store) };
 }
 
-const base = { configs: CONFIGS, tasks: TASKS, repeats: 1 };
+const base = { models: MODELS, tasks: TASKS, repeats: 1 };
 
 describe('EvalService', () => {
   it('runs every configuration against every task, once per repeat', async () => {
@@ -78,8 +79,9 @@ describe('EvalService', () => {
     const { run, service } = setup();
 
     await service.runSuite({
-      configs: ['opus-lookup-only'],
+      models: ['claude-opus-5'],
       tasks: ['order-status'],
+      tools: ['get_order'],
     });
 
     expect(run).toHaveBeenCalledWith(
@@ -88,6 +90,7 @@ describe('EvalService', () => {
         model: 'claude-opus-5',
         tools: ['get_order'],
         skills: [],
+        memories: [],
       },
       expect.objectContaining({}),
     );
@@ -122,7 +125,7 @@ describe('EvalService', () => {
 
     expect(
       suite.runs
-        .filter((suiteRun) => suiteRun.configId === 'opus-both-tools')
+        .filter((suiteRun) => suiteRun.configId === 'claude-opus-5')
         .map((suiteRun) => suiteRun.status),
     ).toEqual(['passed', 'passed']);
     expect(summary.configs[0]).toMatchObject({ passed: 2, n: 2 });
@@ -133,7 +136,7 @@ describe('EvalService', () => {
     const { service } = setup();
 
     const { suite } = await service.runSuite({
-      configs: ['opus-both-tools'],
+      models: ['claude-opus-5'],
       tasks: ['order-status'],
       repeats: 1,
     });
@@ -187,7 +190,7 @@ describe('EvalService', () => {
     const seen: SuiteStreamEvent[] = [];
 
     await service.runSuite(
-      { configs: ['opus-both-tools'], tasks: ['order-status'], repeats: 2 },
+      { models: ['claude-opus-5'], tasks: ['order-status'], repeats: 2 },
       { onEvent: (event) => seen.push(event) },
     );
 
@@ -269,37 +272,86 @@ describe('EvalService', () => {
     // One repeat, not three: the comparison is paired over tasks, so repeating
     // a task multiplies what a suite costs without moving the p-value floor.
     expect(suite.repeats).toBe(1);
-    expect(suite.configIds).toHaveLength(5);
-    expect(suite.taskIds).toHaveLength(18);
-    expect(suite.total).toBe(90);
+    expect(suite.configIds).toHaveLength(3);
+    expect(suite.taskIds).toHaveLength(24);
+    expect(suite.total).toBe(72);
   });
 
-  it(`carries the configuration's skill selection into the run it records`, async () => {
+  // The arms are built per request rather than picked from a catalogue, so
+  // without this a reopened suite could not say what it ran.
+  it('records the arms it built in the suite file', async () => {
     const { service } = setup();
 
     const { suite } = await service.runSuite({
-      configs: ['haiku-both-tools', 'haiku-both-tools-skills'],
+      models: ['claude-haiku-4-5'],
       tasks: ['order-status'],
+      tools: ['get_order'],
+      skills: ['order-ledger-conventions'],
+      memories: ['support-desk-policy'],
+    });
+
+    expect(service.load(suite.id)?.suite.configs).toEqual([
+      {
+        id: 'claude-haiku-4-5',
+        label: 'Claude Haiku 4.5',
+        model: 'claude-haiku-4-5',
+        tools: ['get_order'],
+        skills: ['order-ledger-conventions'],
+        memories: ['support-desk-policy'],
+      },
+    ]);
+  });
+
+  it('gives every arm the suite\'s skill and memory selection', async () => {
+    const { service } = setup();
+
+    const { suite } = await service.runSuite({
+      models: MODELS,
+      tasks: ['order-status'],
+      skills: ['order-ledger-conventions'],
+      memories: ['support-desk-policy'],
       repeats: 1,
     });
 
-    // The paired arms differ in nothing else, so a suite file that did not
-    // record the skill selection could not say which arm a run belonged to
-    // beyond its id.
-    const bySkills = Object.fromEntries(
-      suite.runs.map((run) => [run.configId, run.result?.skillsSelected]),
-    );
-    expect(bySkills).toEqual({
-      'haiku-both-tools': [],
-      'haiku-both-tools-skills': ['order-ledger-conventions'],
-    });
+    // The arms differ in the model and nothing else, so the run record has to
+    // carry both context axes or a reopened suite could not show what each arm
+    // was actually given.
+    for (const run of suite.runs) {
+      expect(run.result?.skillsSelected).toEqual(['order-ledger-conventions']);
+      expect(run.result?.memoriesSelected).toEqual(['support-desk-policy']);
+    }
   });
 
-  it('rejects an unknown configuration with 400', async () => {
+  it('pins every arm to no memory when none is named', async () => {
+    const { run, service } = setup();
+
+    await service.runSuite({
+      models: ['claude-haiku-4-5'],
+      tasks: ['order-status'],
+    });
+
+    // Omission is not "leave it alone": Hermes injects MEMORY.md whatever the
+    // toolset says, so an unasked-for suite must still pin the store empty.
+    expect(run.mock.calls[0][0].memories).toEqual([]);
+    expect(run.mock.calls[0][0].skills).toEqual([]);
+  });
+
+  it('defaults to every tool when none is named', async () => {
+    const { run, service } = setup();
+
+    await service.runSuite({
+      models: ['claude-haiku-4-5'],
+      tasks: ['order-status'],
+    });
+
+    expect(run.mock.calls[0][0].tools).toEqual(['get_order', 'calculator']);
+  });
+
+  it('rejects an unknown model with 400', async () => {
     const { run, service } = setup();
 
     await expect(
-      service.runSuite({ configs: ['gpt-5-yolo'] }),
+      service.runSuite({ models: ['gpt-5-yolo'] }),
     ).rejects.toMatchObject({ status: 400 });
     expect(run).not.toHaveBeenCalled();
   });

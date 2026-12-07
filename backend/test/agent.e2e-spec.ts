@@ -18,6 +18,7 @@ const RESULT: AgentRunResult = {
   model: 'claude-opus-5',
   toolsSelected: ['get_order', 'calculator'],
   skillsSelected: [],
+  memoriesSelected: [],
   toolsCalled: ['get_order', 'calculator'],
   toolEvents: [
     { tool: 'get_order', builtIn: false, durationMs: 5, isError: false },
@@ -149,6 +150,43 @@ describe('AgentController (e2e)', () => {
       .send({ input: 'hello', skills: ['make-me-a-sandwich'] })
       .expect(400));
 
+  it('serves the memory catalogue', async () => {
+    const response = await request(app.getHttpServer())
+      .get('/api/v1/agent/memories')
+      .expect(200);
+
+    expect(response.body.data).toEqual([
+      { id: 'support-desk-policy', label: 'Support desk policy' },
+    ]);
+  });
+
+  it('forwards a memory selection', async () => {
+    await request(app.getHttpServer())
+      .post(ENDPOINT)
+      .send({
+        input: 'escalation code for a damaged shipment?',
+        memories: ['support-desk-policy'],
+      })
+      .expect(200);
+
+    expect(run).toHaveBeenCalledWith({
+      input: 'escalation code for a damaged shipment?',
+      memories: ['support-desk-policy'],
+    });
+  });
+
+  it('accepts an empty memory selection', () =>
+    request(app.getHttpServer())
+      .post(ENDPOINT)
+      .send({ input: 'hello', memories: [] })
+      .expect(200));
+
+  it('rejects a memory outside the catalogue', () =>
+    request(app.getHttpServer())
+      .post(ENDPOINT)
+      .send({ input: 'hello', memories: ['the-launch-codes'] })
+      .expect(400));
+
   it('forwards a narrowed tool selection', async () => {
     await request(app.getHttpServer())
       .post(ENDPOINT)
@@ -191,7 +229,10 @@ describe('AgentController (e2e)', () => {
       .send({ input: 'x'.repeat(8_001) })
       .expect(400));
 
-  it('rejects config fields the backend owns', () =>
+  // Each axis is a flat array of catalogue ids. A nested envelope is not an
+  // alternative spelling of one, and silently ignoring it would run an arm the
+  // caller did not ask for.
+  it('rejects a nested config envelope', () =>
     request(app.getHttpServer())
       .post(ENDPOINT)
       .send({ input: 'hello', config: { skills: ['search'], memory: true } })
