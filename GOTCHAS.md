@@ -133,8 +133,11 @@ deselected `calculator` is called, denied, and recorded with `denied: true`.
 **Do not flag the denial `isError`** — that is what first shipped, and it opens
 Hermes' circuit breaker against our own server. See 13.
 
-**Caveat.** `selection.json` holds one selection at a time, so a parallel runner
-with differing tool sets would race. Sequential runs are correct.
+**Caveat.** `selection.json` holds one selection at a time, so two runs in
+flight would scope each other's tools — silently, with a plausible answer either
+way. `AgentService` therefore serialises every run through a promise chain, which
+covers the suite runner and the single-run UI together. A suite is strictly
+sequential as a result, and that is what sets how long one takes.
 
 ---
 
@@ -215,6 +218,13 @@ baseline (one near-empty prompt) and subtract it, or compare only
 Haiku 4.5 and Sonnet 5 came back 2 ms apart on one task (2199 ms vs 2201 ms).
 That is noise. Any comparison needs N runs per model and a median before it means
 anything.
+
+**What this cost in the end.** Repeats are not the lever people expect. The
+comparison is paired across tasks, so what decides whether a difference can be
+detected at all is the number of *tasks the two configurations differ on*: the
+smallest two-sided p a sign test can produce is `2^(1-m)` for `m` differing
+tasks, which is 0.0625 at five and 0.031 at six. Under six differing tasks no
+amount of repeating resolves anything. See `backend/src/eval/stats.ts`.
 
 ---
 
@@ -326,6 +336,38 @@ and `denied` for grading, which reads them from there anyway.
 
 **Lesson.** On a shared harness, an error result is not free: something upstream
 is counting it. Decide what the error is *for* before using the error channel.
+
+---
+
+## 14. A refused tool call still arrives as a tool call
+
+**Symptom.** A configuration with the calculator deselected *passed*
+`two-order-sum`, a task whose whole point is that the calculator was used:
+
+```
+opus-lookup-only  two-order-sum  passed  ✓contains(169.5) ✓mustUse(get_order) ✓mustUse(calculator)
+```
+
+The answer was right — the model did the arithmetic in its head and said so —
+and `calculator` was sitting in `toolsCalled`.
+
+**Cause.** Our own enforcement from 13. The model calls a tool outside the run's
+selection, `eval-tools-mcp` refuses it and returns text rather than an error
+(13), and Hermes reports the whole exchange as a normal `tool.started` /
+`tool.completed` pair. So `toolsCalled` records *reaching* for a tool, not
+*using* one — and a `mustUse` check written against it scores a configuration as
+having a tool it does not have. The configuration that was supposed to be the
+clearest negative control was the one it broke.
+
+**Fix.** `scoreRun` reads `denied` out of the MCP trajectory and treats a tool
+whose every call was refused as not used. The failing check now reads
+`observed: get_order, calculator (denied)`, which is also the clearest possible
+explanation in the run inspector. `noTools` deliberately keeps the opposite
+rule: a refused call still fails it, because the agent still reached.
+
+**Lesson.** When you enforce something yourself, decide what the enforcement
+looks like to the grader *before* the grader reads it. `toolsCalled` answers
+"what did the model attempt", not "what did it get".
 
 ---
 

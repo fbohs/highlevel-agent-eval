@@ -3,9 +3,14 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentService, RunAbortedError } from './agent.service.js';
-import { HermesRun, HermesRunFailure, HermesRunsClient } from './hermes-runs.js';
+import {
+  HermesRun,
+  HermesRunFailure,
+  HermesRunsClient,
+} from './hermes-runs.js';
 
-const DEFAULT_MODEL = 'claude-opus-5';
+// A run that names no model gets the cheapest one in the catalogue.
+const DEFAULT_MODEL = 'claude-haiku-4-5';
 const PROVIDER = 'anthropic';
 const ALL_TOOLS = ['get_order', 'calculator'];
 
@@ -40,6 +45,16 @@ function requestAt(run: ReturnType<typeof vi.fn>, index: number) {
     instructions: string;
     input: string;
   };
+}
+
+// Mirrors fetch: an already-aborted signal rejects rather than waiting for an
+// abort event that has already fired.
+function rejectsOnAbort({ signal }: { signal: AbortSignal }): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    const stop = () => reject(new Error('aborted'));
+    if (signal.aborted) stop();
+    signal.addEventListener('abort', stop);
+  });
 }
 
 function selection(stateDir: string) {
@@ -172,6 +187,62 @@ describe('AgentService', () => {
     expect(requestAt(run, 0).instructions).toContain('No tools are enabled');
   });
 
+  it('runs one at a time, so two runs cannot rescope each other', async () => {
+    const { run, stateDir, service } = setup();
+    let release: (value: HermesRun) => void = () => undefined;
+    let started = 0;
+
+    run.mockImplementation(() => {
+      started += 1;
+      return started === 1
+        ? new Promise<HermesRun>((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve(hermesRun());
+    });
+
+    const first = service.run({ input: 'first', tools: ['get_order'] });
+    const second = service.run({ input: 'second', tools: ['calculator'] });
+
+    await vi.waitFor(() => expect(started).toBe(1));
+    // selection.json holds one selection, and the MCP server reads it when the
+    // first run's tool call arrives. A second run publishing now would silently
+    // hand the first run the wrong tools.
+    expect(selection(stateDir).allowed).toEqual(['get_order']);
+
+    release(hermesRun());
+    await expect(first).resolves.toMatchObject({
+      toolsSelected: ['get_order'],
+    });
+    await expect(second).resolves.toMatchObject({
+      toolsSelected: ['calculator'],
+    });
+    expect(selection(stateDir).allowed).toEqual(['calculator']);
+  });
+
+  it('does not start a queued run whose caller has already left', async () => {
+    const { run, service } = setup();
+    let release: (value: HermesRun) => void = () => undefined;
+    run.mockImplementationOnce(
+      () =>
+        new Promise<HermesRun>((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    const gone = new AbortController();
+    const first = service.run({ input: 'first' });
+    const second = service.run({ input: 'second' }, { signal: gone.signal });
+
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    gone.abort();
+    release(hermesRun());
+
+    await first;
+    await expect(second).rejects.toBeInstanceOf(RunAbortedError);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it('reports our tools by catalogue id and built-ins by their own name', async () => {
     const { run, service } = setup();
     run.mockResolvedValue(
@@ -179,7 +250,11 @@ describe('AgentService', () => {
         toolEvents: [
           { tool: 'web_search', durationMs: 16, isError: false },
           { tool: 'mcp__eval_tools__get_order', durationMs: 5, isError: false },
-          { tool: 'mcp__eval_tools__calculator', durationMs: 2, isError: false },
+          {
+            tool: 'mcp__eval_tools__calculator',
+            durationMs: 2,
+            isError: false,
+          },
         ],
       }),
     );
@@ -241,7 +316,10 @@ describe('AgentService', () => {
 
     // The MCP trajectory alone would have reported nothing here, so a noTools
     // task would have passed a run that actually searched the web.
-    const result = await service.run({ input: 'capital of France?', tools: [] });
+    const result = await service.run({
+      input: 'capital of France?',
+      tools: [],
+    });
 
     expect(result.toolsCalled).toEqual(['web_search']);
     expect(result.toolEvents[0].builtIn).toBe(true);
@@ -391,15 +469,13 @@ describe('AgentService', () => {
   it('aborts the upstream run when the caller goes away', async () => {
     const { run, service } = setup();
     const gone = new AbortController();
+    run.mockImplementation(rejectsOnAbort);
 
-    run.mockImplementation(
-      ({ signal }: { signal: AbortSignal }) =>
-        new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => reject(new Error('aborted')));
-        }),
+    const pending = service.run(
+      { input: 'never mind' },
+      { signal: gone.signal },
     );
-
-    const pending = service.run({ input: 'never mind' }, { signal: gone.signal });
+    await vi.waitFor(() => expect(run).toHaveBeenCalled());
     gone.abort();
 
     // Not a 502: nobody is listening, so there is no failure to report.
@@ -414,14 +490,10 @@ describe('AgentService', () => {
     const deadline = new AbortController();
     vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
 
-    run.mockImplementation(
-      ({ signal }: { signal: AbortSignal }) =>
-        new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => reject(new Error('aborted')));
-        }),
-    );
+    run.mockImplementation(rejectsOnAbort);
 
     const pending = service.run({ input: 'take forever' });
+    await vi.waitFor(() => expect(run).toHaveBeenCalled());
     deadline.abort();
 
     await expect(pending).rejects.toMatchObject({ status: 504 });
