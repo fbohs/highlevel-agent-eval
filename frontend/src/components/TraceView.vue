@@ -151,7 +151,10 @@ summary:hover {
   background: #f4f4f5;
   border-radius: 0.25rem;
   overflow-x: auto;
+  /* Same as the run's panes: pre-wrap alone breaks on spaces, and a tool
+     argument or result can be one unbroken token. */
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .payload.empty {
