@@ -3,12 +3,15 @@ import { onMounted, ref } from 'vue'
 import {
   fetchMemories,
   fetchModels,
+  fetchRun,
+  fetchRuns,
   fetchSkills,
   fetchTools,
   streamAgent,
   type AgentModel,
   type AgentRunResult,
   type AgentTool,
+  type StoredRunIndexEntry,
 } from '@/api/client'
 import TraceView from '@/components/TraceView.vue'
 import { hydrateSpans, startSpan, type TraceSpan } from '@/components/trace'
@@ -38,6 +41,11 @@ const spans = ref<TraceSpan[]>([])
 const result = ref<AgentRunResult | null>(null)
 const error = ref<string | null>(null)
 
+const past = ref<StoredRunIndexEntry[]>([])
+// Set while a recorded run is on screen, so the view can say the answer is a
+// replay rather than something this page just produced.
+const replaying = ref<string | null>(null)
+
 let inFlight: AbortController | null = null
 
 // The backend owns every catalogue, so the pickers are populated from it
@@ -60,7 +68,18 @@ onMounted(async () => {
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Could not load catalogues'
   }
+
+  await refreshPast()
 })
+
+async function refreshPast() {
+  try {
+    past.value = await fetchRuns()
+  } catch {
+    // A missing history is not worth an error banner over the run itself.
+    past.value = []
+  }
+}
 
 async function submit() {
   loading.value = true
@@ -68,6 +87,7 @@ async function submit() {
   spans.value = []
   result.value = null
   error.value = null
+  replaying.value = null
 
   inFlight = new AbortController()
 
@@ -111,14 +131,47 @@ async function submit() {
       error.value = e instanceof Error ? e.message : 'Unknown error'
     }
   } finally {
+    const abandoned = inFlight.signal.aborted
     inFlight = null
     loading.value = false
+    // The backend records every run it is asked for except an abandoned one,
+    // so the history is refreshed on a failure too.
+    if (!abandoned) await refreshPast()
   }
 }
 
 function finish(tool: string, durationMs: number, isError: boolean) {
   const span = spans.value.find((item) => item.tool === tool && item.durationMs === null)
   if (span) Object.assign(span, { durationMs, isError })
+}
+
+// Puts a recorded run back on screen. The form is restored too, so the reader
+// sees what was asked and can re-run it with one click rather than
+// reconstructing the selection from the trace.
+async function open(id: string) {
+  if (!id || loading.value) return
+
+  error.value = null
+
+  try {
+    const run = await fetchRun(id)
+
+    input.value = run.request.input
+    model.value = run.result?.model ?? run.request.model ?? model.value
+    selectedTools.value = [...(run.result?.toolsSelected ?? run.request.tools ?? [])]
+    selectedSkills.value = [...(run.result?.skillsSelected ?? run.request.skills ?? [])]
+    selectedMemories.value = [...(run.result?.memoriesSelected ?? run.request.memories ?? [])]
+
+    result.value = run.result
+    output.value = run.result?.output ?? ''
+    // An empty span list makes hydrateSpans rebuild the trace from the stored
+    // tool events, which is all a replay has — there were no live frames.
+    spans.value = run.result ? hydrateSpans([], run.result) : []
+    error.value = run.error?.message ?? null
+    replaying.value = id
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : 'Could not open that run'
+  }
 }
 
 function cancel() {
@@ -184,8 +237,28 @@ function cancel() {
           {{ loading ? 'Running…' : 'Run agent' }}
         </button>
         <button v-if="loading" type="button" @click="cancel">Cancel</button>
+
+        <label v-if="past.length && !loading" class="history">
+          Earlier run
+          <select :value="replaying ?? ''" @change="open(($event.target as HTMLSelectElement).value)">
+            <option value="">—</option>
+            <option v-for="entry in past" :key="entry.id" :value="entry.id">
+              {{ new Date(entry.createdAt).toLocaleString() }} ·
+              {{ entry.status === 'failed' ? 'failed' : entry.model }} · {{ entry.input }}
+            </option>
+          </select>
+        </label>
       </div>
+
+      <p class="plan">
+        Every run started here is recorded, so it survives a refresh. Suite runs are not — a suite
+        keeps its own, under the Suite tab.
+      </p>
     </form>
+
+    <p v-if="replaying" class="replay">
+      Showing a recorded run. The form holds what it was asked, so running again repeats it.
+    </p>
 
     <TraceView
       v-if="spans.length || result"
@@ -274,10 +347,29 @@ legend {
 }
 
 .actions {
-  display: grid;
-  grid-auto-flow: column;
-  justify-content: start;
-  gap: 0.5rem;
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.history {
+  font-size: 0.8125rem;
+}
+
+.history select {
+  padding: 0.375rem;
+  /* The option text carries a truncated prompt, so the control is capped and
+     the text clipped rather than letting the row drive the form's width. */
+  max-width: 22rem;
+}
+
+.plan,
+.replay {
+  margin: 0;
+  font-size: 0.75rem;
+  color: #71717a;
+  max-width: 44rem;
 }
 
 details {
