@@ -15,12 +15,15 @@ export interface EvalTask {
   expect: EvalExpectations
 }
 
+// An arm of a suite. Built per request rather than picked from a catalogue,
+// so it arrives with the suite that ran it.
 export interface EvalConfig {
   id: string
   label: string
   model: string
   tools: string[]
   skills: string[]
+  memories: string[]
 }
 
 export type CheckKind = 'contains' | 'notContains' | 'mustUse' | 'noTools'
@@ -48,6 +51,9 @@ export interface Suite {
   id: string
   createdAt: string
   completedAt: string | null
+  // Absent on suites recorded before the arms became ad hoc; those only have
+  // `configIds`, and their ids are catalogue names this build cannot resolve.
+  configs?: EvalConfig[]
   configIds: string[]
   taskIds: string[]
   repeats: number
@@ -98,6 +104,7 @@ export interface SuiteIndexEntry {
   id: string
   createdAt: string
   completedAt: string | null
+  configs?: EvalConfig[]
   configIds: string[]
   taskIds: string[]
   repeats: number
@@ -105,10 +112,14 @@ export interface SuiteIndexEntry {
   completed: number
 }
 
+// One arm per model; tools, skills and memory are shared by every arm, so a
+// head-to-head differs in the model alone.
 export interface RunSuiteRequest {
-  configs?: string[]
+  models?: string[]
   tasks?: string[]
+  tools?: string[]
   skills?: string[]
+  memories?: string[]
   repeats?: number
 }
 
@@ -120,10 +131,6 @@ export type SuiteStreamEvent =
 
 export function fetchEvalTasks(): Promise<EvalTask[]> {
   return send<EvalTask[]>('/eval/tasks')
-}
-
-export function fetchEvalConfigs(): Promise<EvalConfig[]> {
-  return send<EvalConfig[]>('/eval/configs')
 }
 
 export function fetchSuites(): Promise<SuiteIndexEntry[]> {

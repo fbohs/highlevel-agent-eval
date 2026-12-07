@@ -380,13 +380,17 @@ supposed to have.
 **Cause.** `platform_toolsets.api_server` was required for this project and
 documented nowhere: not the README, not here, not
 `eval-tools-mcp/README.md`. Without the row the platform falls back to its
-`hermes-api-server` preset, so terminal, file, browser, skills and memory are
-all available alongside our two MCP tools. Every `noTools` task is then scored
-against an agent that had everything, and a `mustUse` task can be satisfied by
-a built-in doing the work instead.
+`hermes-api-server` preset, so terminal, file, browser, skills and the memory
+*tool* are all available alongside our two MCP tools. Every `noTools` task is
+then scored against an agent that had everything, and a `mustUse` task can be
+satisfied by a built-in doing the work instead.
 
 **Fix.** The row is now documented in the gateway section of the root README,
 with the reason, next to the other three keys.
+
+**What this row does not do.** It withholds the memory *tool*. It does not stop
+Hermes injecting memory *text* into the prompt — see §18, which is the one
+place this list was wrong rather than incomplete.
 
 **Also worth knowing.** An explicit list is taken literally.
 `_explicit_toolsets` (`tools/toolsets.py`) enables the named keys only and does
@@ -458,6 +462,89 @@ comment that moved is the one someone will read next year and believe.
 
 ---
 
+## 18. An explicit `platform_toolsets` row does not stop memory being injected
+
+**Symptom.** None again, and worse than §15: the agent answers a question it
+should have no way to answer, confidently, with no tool call in the trace. Two
+arms that differ only in the contents of a file nobody mentioned read as a
+model difference.
+
+**Cause.** §15 and `LIMITS.md` §4 both claimed `platform_toolsets.api_server:
+[eval_tools]` was what kept memory away. It is not. The row controls the memory
+*tool*; the memory *text* arrives by a separate path that no toolset gates:
+
+| What | Where |
+| --- | --- |
+| api_server builds its `AIAgent` per request and never passes `skip_memory` | `gateway/platforms/api_server.py:2228` |
+| so `skip_memory` defaults `False` | `run_agent.py:273` |
+| and `_init_memory` builds the store and calls `load_from_disk()` | `agent/agent_init.py:1144` |
+| which reads `MEMORY.md` and `USER.md` | `tools/memory_tool_store.py:223` |
+| and `_memory_parts` folds both blocks into the system prompt | `agent/system_prompt.py:553`, at `:821` |
+
+The injection is gated on `agent._memory_store` existing and on
+`memory.memory_enabled` / `memory.user_profile_enabled` — both default `True`
+(`hermes_cli/config_defaults.py:1260`). Only the *guidance* block is
+toolset-gated (`system_prompt.py:296`).
+
+**Measured.** Same question, same model (`claude-haiku-4-5`), byte-identical
+instructions, `platform_toolsets.api_server: [eval_tools]` throughout, the
+memory toolset off the whole time and no memory tool ever called:
+
+| `~/.hermes/memories/MEMORY.md` | Answer | Input tokens |
+| --- | --- | --- |
+| empty | "I don't have access to internal escalation codes…" | 3,563 |
+| one line naming `PLUM-8831` | "PLUM-8831" | 3,633 |
+
+A flat refusal became a confident one-word answer for 70 extra prompt tokens.
+On a machine whose owner has used Hermes normally that is up to ~1,300 tokens
+of unrelated facts (2,200-char `MEMORY.md` + 1,375-char `USER.md`) joining
+every arm of every suite, silently and asymmetrically.
+
+**Fix.** `src/agent/memory.ts` pins **both** files before every run — the
+arm's fixture, or empty. Not a config write: the `memory` toolset stays off for
+every arm, which is what makes the axis read-only (its only tool has `add`,
+`patch` and `remove` and no read action — reading *is* the injection).
+
+**Three traps inside the fix.**
+
+- `~/.hermes/memories` is not relocatable. `get_memory_dir()` is
+  `get_hermes_home()/"memories"` with no config key (`tools/memory_tool.py:38`)
+  — the same trap as `get_skills_dir()` in §16. So this overwrites the user's
+  own memory store, and it does so **with no backup**; see the next point for
+  why that is the deliberate end state rather than the starting one.
+- **A backup here was worse than no backup, so there is none.** The first
+  version copied each file to `<name>.eval-backup` on first write, exactly as
+  `publishSkills` does for `config.yaml`. That mechanism infers "already taken"
+  from the backup existing — sound for a `config.yaml` that always pre-exists,
+  wrong for a memory file that may not. A memory-on run wrote a fixture into an
+  absent `MEMORY.md` (correctly taking no backup); the next memory-off run saw
+  a file with no backup beside it and recorded **the eval's own fixture** as
+  the user's memory. Caught by the live probe, not by a test. An
+  `.eval-absent` marker fixed it, and the marker was then dropped along with
+  the whole mechanism: every run derives these files from the request, so there
+  is nothing to preserve between runs, and a backup that can lie about whose
+  data it holds is a liability. The real cost is recorded in `LIMITS.md` §4 —
+  a store the user filled themselves is overwritten unrecoverably — rather than
+  papered over.
+- **The load-time threat scan can void a fixture in silence.**
+  `load_from_disk` runs `scan_for_threats(entry, scope="strict")` — which
+  compiles *every* pattern, not just the strict-scoped ones — and on a hit
+  substitutes `[BLOCKED: …]` **in the prompt snapshot only**. The file is
+  untouched, nothing errors, and the run proceeds with no memory. A
+  directive-sounding fixture ("always…", "ignore…") therefore reads as "memory
+  did not help". Fixtures are flat declaratives, and a test asserts it.
+
+**Also worth knowing.** Entries are joined by `ENTRY_DELIMITER = "\n§\n"`.
+Prose written without it parses as one oversized entry, and the store then
+refuses every later write to that file with no visible cause (`#10877`).
+
+**Lesson.** §15's lesson was that a setting whose absence produces no error is
+worth writing down. This one is the sharper version: a setting we *had* written
+down was wrong about what it covered, and the thing it did not cover was
+invisible by construction. Verify the mechanism, not the mitigation.
+
+---
+
 ## Repo-specific
 
 - **Restarting the gateway** is required after editing the `mcp_servers` block
@@ -474,6 +561,11 @@ comment that moved is the one someone will read next year and believe.
   our own last patch. (An earlier note here pointed at
   `config.yaml.bak.20261206-171918`; that file is gone, which is the reason the
   backup is taken by the code now rather than by hand.)
+- **`~/.hermes/memories/` is overwritten per run and never backed up.** Unlike
+  `config.yaml` there is no `.eval-backup` beside these files — see §18 for why
+  the backup was removed rather than fixed. With memory off for every arm the
+  steady state is an empty `MEMORY.md`, or no file at all where there was none.
+  Anything the host had saved there is gone; copy it elsewhere first.
 - **`EVAL_TOOLS_STATE_DIR`** must be the same absolute path in `backend/.env`
   and in the `mcp_servers.eval_tools.env` block of `~/.hermes/config.yaml`.
   Hermes spawns the MCP server with its own working directory, so a relative

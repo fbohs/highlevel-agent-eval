@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import RunView from '../views/RunView.vue'
 import {
+  fetchMemories,
   fetchModels,
   fetchSkills,
   fetchTools,
@@ -14,12 +15,14 @@ vi.mock('@/api/client', () => ({
   fetchModels: vi.fn<typeof fetchModels>(),
   fetchTools: vi.fn<typeof fetchTools>(),
   fetchSkills: vi.fn<typeof fetchSkills>(),
+  fetchMemories: vi.fn<typeof fetchMemories>(),
   streamAgent: vi.fn<typeof streamAgent>(),
 }))
 
 const fetchModelsMock = vi.mocked(fetchModels)
 const fetchToolsMock = vi.mocked(fetchTools)
 const fetchSkillsMock = vi.mocked(fetchSkills)
+const fetchMemoriesMock = vi.mocked(fetchMemories)
 const streamAgentMock = vi.mocked(streamAgent)
 
 const MODELS = [
@@ -28,6 +31,8 @@ const MODELS = [
 ]
 
 const SKILLS = [{ id: 'order-ledger-conventions', label: 'Order ledger conventions' }]
+
+const MEMORIES = [{ id: 'support-desk-policy', label: 'Support desk policy' }]
 
 const TOOLS = [
   { id: 'get_order', label: 'Order lookup' },
@@ -62,8 +67,8 @@ const completes = () => replay({ type: 'run.completed', data: RESULT })
 const ready = (wrapper: ReturnType<typeof mount>) =>
   vi.waitFor(() => {
     expect(wrapper.findAll('option')).toHaveLength(2)
-    // Two tools and one skill.
-    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(3)
+    // Two tools, one skill and one memory.
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(4)
   })
 
 describe('RunView', () => {
@@ -72,9 +77,11 @@ describe('RunView', () => {
     fetchModelsMock.mockReset()
     fetchToolsMock.mockReset()
     fetchSkillsMock.mockReset()
+    fetchMemoriesMock.mockReset()
     fetchModelsMock.mockResolvedValue(MODELS)
     fetchToolsMock.mockResolvedValue(TOOLS)
     fetchSkillsMock.mockResolvedValue(SKILLS)
+    fetchMemoriesMock.mockResolvedValue(MEMORIES)
   })
 
   it('disables submit until there is input', async () => {
@@ -106,14 +113,22 @@ describe('RunView', () => {
       'Order lookup',
       'Calculator',
       'Order ledger conventions',
+      'Support desk policy',
     ])
-    for (const box of wrapper.findAll<HTMLInputElement>('input[value^="get_"], input[value="calculator"]')) {
+    for (const box of wrapper.findAll<HTMLInputElement>(
+      'input[value^="get_"], input[value="calculator"]',
+    )) {
       expect(box.element.checked).toBe(true)
     }
     // Skills default off, the inverse of tools: turning the skills toolset on
     // changes the system prompt Hermes injects.
     expect(
       wrapper.get<HTMLInputElement>('input[value="order-ledger-conventions"]').element.checked,
+    ).toBe(false)
+    // Memory defaults off for a blunter reason: selecting none is what pins
+    // Hermes' memory store empty, so the run cannot inherit the host's facts.
+    expect(
+      wrapper.get<HTMLInputElement>('input[value="support-desk-policy"]').element.checked,
     ).toBe(false)
   })
 
@@ -134,6 +149,7 @@ describe('RunView', () => {
         model: 'claude-sonnet-5',
         tools: ['get_order', 'calculator'],
         skills: [],
+        memories: [],
       },
       expect.any(Function),
       expect.any(AbortSignal),
@@ -241,7 +257,13 @@ describe('RunView', () => {
     await vi.waitFor(() => expect(wrapper.find('.result').exists()).toBe(true))
 
     expect(streamAgentMock).toHaveBeenCalledWith(
-      { input: 'status of A100?', model: 'claude-opus-5', tools: ['get_order'], skills: [] },
+      {
+        input: 'status of A100?',
+        model: 'claude-opus-5',
+        tools: ['get_order'],
+        skills: [],
+        memories: [],
+      },
       expect.any(Function),
       expect.any(AbortSignal),
     )
@@ -262,7 +284,7 @@ describe('RunView', () => {
     await vi.waitFor(() => expect(wrapper.find('.result').exists()).toBe(true))
 
     expect(streamAgentMock).toHaveBeenCalledWith(
-      { input: 'capital of France?', model: 'claude-opus-5', tools: [], skills: [] },
+      { input: 'capital of France?', model: 'claude-opus-5', tools: [], skills: [], memories: [] },
       expect.any(Function),
       expect.any(AbortSignal),
     )
@@ -285,6 +307,31 @@ describe('RunView', () => {
         model: 'claude-opus-5',
         tools: ['get_order', 'calculator'],
         skills: ['order-ledger-conventions'],
+        memories: [],
+      },
+      expect.any(Function),
+      expect.any(AbortSignal),
+    )
+  })
+
+  it('sends a memory selection, which pins the harness store for the run', async () => {
+    completes()
+
+    const wrapper = mount(RunView)
+    await ready(wrapper)
+
+    await wrapper.get('input[value="support-desk-policy"]').setValue(true)
+    await wrapper.get('textarea').setValue('escalation code for a damaged shipment?')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.find('.result').exists()).toBe(true))
+
+    expect(streamAgentMock).toHaveBeenCalledWith(
+      {
+        input: 'escalation code for a damaged shipment?',
+        model: 'claude-opus-5',
+        tools: ['get_order', 'calculator'],
+        skills: [],
+        memories: ['support-desk-policy'],
       },
       expect.any(Function),
       expect.any(AbortSignal),

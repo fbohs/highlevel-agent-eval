@@ -5,6 +5,7 @@ export interface RunAgentRequest {
   model?: string
   tools?: string[]
   skills?: string[]
+  memories?: string[]
 }
 
 export interface ToolCall {
@@ -30,6 +31,10 @@ export interface AgentRunResult {
   // Absent on suites recorded before the skills axis existed, so every reader
   // has to treat a missing value as "no skills".
   skillsSelected?: string[]
+  // Same again for the memory axis: a missing value is "no memory", not
+  // unknown. It is the honest reading either way — before the axis existed no
+  // run asked for memory, even though one could silently have been given some.
+  memoriesSelected?: string[]
   // Every tool the run called, built-ins included.
   toolsCalled: string[]
   toolEvents: ToolEvent[]
@@ -61,6 +66,10 @@ export function fetchSkills(): Promise<AgentTool[]> {
   return send<AgentTool[]>('/agent/skills')
 }
 
+export function fetchMemories(): Promise<AgentTool[]> {
+  return send<AgentTool[]>('/agent/memories')
+}
+
 export type AgentStreamEvent =
   | {
       type: 'run.started'
@@ -68,6 +77,7 @@ export type AgentStreamEvent =
       model: string
       toolsSelected: string[]
       skillsSelected: string[]
+      memoriesSelected: string[]
     }
   | { type: 'output.delta'; text: string }
   | { type: 'tool.started'; tool: string; builtIn: boolean }

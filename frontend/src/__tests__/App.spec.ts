@@ -1,18 +1,25 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import App from '../App.vue'
-import { fetchModels, fetchTools, streamAgent } from '@/api/client'
-import { fetchEvalConfigs, fetchEvalTasks, fetchSuites, streamSuite } from '@/api/eval'
+import {
+  fetchMemories,
+  fetchModels,
+  fetchSkills,
+  fetchTools,
+  streamAgent,
+} from '@/api/client'
+import { fetchEvalTasks, fetchSuites, streamSuite } from '@/api/eval'
 
 vi.mock('@/api/client', () => ({
   fetchModels: vi.fn<typeof fetchModels>(),
   fetchTools: vi.fn<typeof fetchTools>(),
+  fetchSkills: vi.fn<typeof fetchSkills>(),
+  fetchMemories: vi.fn<typeof fetchMemories>(),
   streamAgent: vi.fn<typeof streamAgent>(),
 }))
 
 vi.mock('@/api/eval', () => ({
   fetchEvalTasks: vi.fn<typeof fetchEvalTasks>(),
-  fetchEvalConfigs: vi.fn<typeof fetchEvalConfigs>(),
   fetchSuites: vi.fn<typeof fetchSuites>(),
   streamSuite: vi.fn<typeof streamSuite>(),
 }))
@@ -25,25 +32,28 @@ describe('App', () => {
     vi.clearAllMocks()
     vi.mocked(fetchModels).mockResolvedValue([])
     vi.mocked(fetchTools).mockResolvedValue([])
+    vi.mocked(fetchSkills).mockResolvedValue([])
+    vi.mocked(fetchMemories).mockResolvedValue([])
     vi.mocked(fetchEvalTasks).mockResolvedValue([])
-    vi.mocked(fetchEvalConfigs).mockResolvedValue([])
     vi.mocked(fetchSuites).mockResolvedValue([])
   })
 
-  it('opens on the single-run view', () => {
+  // The comparison is the point of the app; a single run is the debugging
+  // view for one cell of it.
+  it('opens on the suite view', () => {
     const wrapper = mount(App)
 
-    expect(hidden(wrapper, '.run')).toBe(false)
-    expect(hidden(wrapper, '.suite')).toBe(true)
+    expect(hidden(wrapper, '.suite')).toBe(false)
+    expect(hidden(wrapper, '.run')).toBe(true)
   })
 
-  it('switches to the suite view', async () => {
+  it('switches to the single-run view', async () => {
     const wrapper = mount(App)
 
     await wrapper.get('nav button:nth-of-type(2)').trigger('click')
 
-    expect(hidden(wrapper, '.suite')).toBe(false)
-    expect(hidden(wrapper, '.run')).toBe(true)
+    expect(hidden(wrapper, '.run')).toBe(false)
+    expect(hidden(wrapper, '.suite')).toBe(true)
   })
 
   // A suite takes minutes; losing it to a tab click would be its own bug.
@@ -53,7 +63,7 @@ describe('App', () => {
     await wrapper.get('nav button:nth-of-type(2)').trigger('click')
     await wrapper.get('nav button:nth-of-type(1)').trigger('click')
 
-    expect(wrapper.find('.suite').exists()).toBe(true)
+    expect(wrapper.find('.run').exists()).toBe(true)
     expect(vi.mocked(fetchEvalTasks)).toHaveBeenCalledTimes(1)
   })
 })
