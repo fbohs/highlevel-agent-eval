@@ -35,11 +35,13 @@ browser                backend (Nest)              Hermes gateway (local)
                       │ scoreRun (pure)  │  │     └──────────┬───────────┘
                       │ summarise (pure) │  │                │ spawns
                       │ SuiteStore       │  │                ▼
-                      └────────┬─────────┘  │     ┌──────────────────────┐
-                               │            │     │ eval-tools-mcp       │
-                       .eval-suites/        │     │  get_order           │
-                       suite-<uuid>.json    │     │  calculator          │
-                                            │     └──────────┬───────────┘
+                      │ RunStore         │  │     ┌──────────────────────┐
+                      └────────┬─────────┘  │     │ eval-tools-mcp       │
+                               │            │     │  get_order           │
+                       .eval-suites/        │     │  calculator          │
+                       suite-<uuid>.json    │     └──────────┬───────────┘
+                       .eval-runs/          │                │
+                       run-<uuid>.json      │                │
                                ┌────────────┴──┐             │
                                │ selection.json│◀────────────┤ reads
                                │ trajectory.   │─────────────┘ appends
@@ -397,6 +399,27 @@ rename, so a reader never sees half a file. The id is validated as a UUID both
 at the route (`ParseUUIDPipe`) and in the store, because a URL segment becomes a
 filesystem path.
 
+### Single runs are recorded by the controller, not the service
+
+`RunStore` mirrors `SuiteStore` — same file-per-record shape, same atomic
+write, same UUID guard — but it is injected into `AgentController` rather than
+`AgentService`. The suite runner drives every one of its runs through the same
+`AgentService.run`, so recording there would write each suite run twice: once
+in the suite's own file, once as a loose run. Two records of one run is two
+things to keep in sync and two places to count from. The controller is the
+single-run surface, so that is where the single-run record belongs.
+
+The consequence is one call site per route rather than one in the service,
+which is the cost of keeping the service unaware of storage. An alternative — a
+`persist` flag on `AgentRunOptions` — would move the duplication into the
+service's signature and leave each caller still having to pass it.
+
+A failed run is recorded; an abandoned one is not. A cancelled run is a caller
+that left, not evidence; but a gateway timeout, a refused bridged run or a
+`skill_manage` refusal are exactly the outcomes worth reopening. Those failures
+carry the run id in the exception body, so a recorded failure keeps the same id
+as the log line and the MCP trajectory written under it.
+
 ### Configuration fails at boot, not at the first request
 
 Every environment variable is read with `getOrThrow`. A missing or empty value
@@ -414,7 +437,9 @@ mounted is a deployment concern, like `HOST` and `PORT`.
 
 ```
 Suite
-  id, createdAt, completedAt, configIds[], taskIds[], repeats, total
+  id, createdAt, completedAt, taskIds[], repeats, total
+  configs: EvalConfig[]          ← the arms in full; built per request
+  configIds[]                    ← their ids, for suites written before that
   runs: SuiteRun[]
 
 SuiteRun
@@ -431,6 +456,12 @@ AgentRunResult
   evalToolCalls[]    ← our tools only: args, result, isError, denied
   runId, hermesRunId, createdAt, latencyMs
   usage: { promptTokens, completionTokens } | null
+
+StoredRun                        ← a single run, recorded on its own
+  id, createdAt
+  request: { input, model?, tools?, skills?, memories? }
+  result: AgentRunResult | null
+  error: { statusCode, message } | null
 ```
 
 `error` is not `failed`, and the distinction is load-bearing: an unscorable run
@@ -444,6 +475,13 @@ the config catalogue, because a suite may have narrowed an arm — and because
 the catalogue can change under an old suite file. On the client both are
 *optional*: a suite written before an axis existed has no such field, and a
 missing value has to read as "none" rather than as absent data.
+
+`StoredRun.request` keeps the request *as asked*, not as resolved, even though
+`result` already carries the resolved selection. The two differ in exactly the
+place that matters: omitting `tools` means every tool and an empty array means
+none, and only the request can still tell them apart. A failed run has no
+result at all, so without the request it could not say what it had been asked
+to do.
 
 ## Testing
 
