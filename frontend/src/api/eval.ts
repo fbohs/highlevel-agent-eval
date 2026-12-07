@@ -20,6 +20,7 @@ export interface EvalConfig {
   label: string
   model: string
   tools: string[]
+  skills: string[]
 }
 
 export type CheckKind = 'contains' | 'notContains' | 'mustUse' | 'noTools'
@@ -107,6 +108,7 @@ export interface SuiteIndexEntry {
 export interface RunSuiteRequest {
   configs?: string[]
   tasks?: string[]
+  skills?: string[]
   repeats?: number
 }
 

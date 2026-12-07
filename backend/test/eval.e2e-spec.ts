@@ -78,12 +78,20 @@ describe('EvalController (e2e)', () => {
       .get(`${ENDPOINT}/tasks`)
       .expect(200);
 
-    expect(response.body.data).toHaveLength(12);
+    expect(response.body.data).toHaveLength(18);
     expect(response.body.data).toContainEqual({
       id: 'order-status',
       label: 'Look up a status',
       input: 'What is the status of order A100?',
       expect: { contains: ['shipped'], mustUse: ['get_order'] },
+    });
+    // The skills tasks turn on a convention stated only in the fixture skill,
+    // so the answer cannot be reasoned to and the axis measures the skill.
+    expect(response.body.data).toContainEqual({
+      id: 'ledger-ref-shipped',
+      label: 'Ledger reference, shipped',
+      input: 'What is the ledger reference for order A100?',
+      expect: { contains: ['HL-S-100-4950'], mustUse: ['get_order'] },
     });
   });
 
@@ -97,6 +105,14 @@ describe('EvalController (e2e)', () => {
       label: 'Opus 5 · lookup only',
       model: 'claude-opus-5',
       tools: ['get_order'],
+      skills: [],
+    });
+    expect(response.body.data).toContainEqual({
+      id: 'haiku-both-tools-skills',
+      label: 'Haiku 4.5 · both tools · skills',
+      model: 'claude-haiku-4-5',
+      tools: ['get_order', 'calculator'],
+      skills: ['order-ledger-conventions'],
     });
   });
 

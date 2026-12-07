@@ -60,7 +60,10 @@ const DESCRIPTIONS: Record<string, string> = {
   calculator: 'do arithmetic on two numbers',
 };
 
-export function toolsSystemPrompt(allowed: readonly string[]): string {
+export function toolsSystemPrompt(
+  allowed: readonly string[],
+  skills: readonly string[] = [],
+): string {
   const lines = allowed.map(
     (id) => `- ${MCP_PREFIX}${id}: ${DESCRIPTIONS[id] ?? id}`,
   );
@@ -70,11 +73,21 @@ export function toolsSystemPrompt(allowed: readonly string[]): string {
     allowed.length
       ? `Use these tools, and only these:\n${lines.join('\n')}`
       : 'No tools are enabled for this run. Answer from the conversation alone.',
+    // The skill index is in the system prompt Hermes injects, but nothing there
+    // tells the model that a question it could answer from reasoning has a
+    // convention behind it. Without this the model answers plausibly and wrong.
+    skills.length
+      ? 'A skills library is available. Call skills_list, then skill_view on any skill covering the question, and follow its procedure exactly: skills record internal conventions that cannot be derived from an order record or guessed. Never call skill_manage — creating or editing a skill corrupts the evaluation.'
+      : null,
     // Hermes always offers its own toolset. Without this the model reaches for
     // execute_code instead of the tool under evaluation and the run measures
     // nothing.
-    'Do not use execute_code, terminal, web_search, or any other built-in tool for this task, and do not compute results yourself if a tool above can do it. Any tool not listed above is disabled and will refuse.',
-  ].join('\n\n');
+    `Do not use execute_code, terminal, web_search, or any other built-in tool for this task${
+      skills.length ? ', beyond skills_list and skill_view' : ''
+    }, and do not compute results yourself if a tool above can do it. Any tool not listed above is disabled and will refuse.`,
+  ]
+    .filter((part) => part !== null)
+    .join('\n\n');
 }
 
 export interface ToolCall {

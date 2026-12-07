@@ -23,6 +23,13 @@ import {
   findAgentModel,
 } from './models.js';
 import {
+  AGENT_SKILL_IDS,
+  HermesConfigTarget,
+  defaultSkillsDir,
+  publishSkills,
+  skillWritesIn,
+} from './skills.js';
+import {
   AGENT_TOOL_IDS,
   ToolCall,
   bridgeToolsIn,
@@ -44,6 +51,7 @@ export interface AgentRunResult {
   output: string;
   model: string;
   toolsSelected: string[];
+  skillsSelected: string[];
   // Every tool the run called, in order, with our MCP tools reduced to their
   // catalogue id. A task's `mustUse` matches on the ids; `noTools` fails on any
   // entry at all, built-ins included.
@@ -67,6 +75,7 @@ export type AgentStreamEvent =
       runId: string;
       model: string;
       toolsSelected: string[];
+      skillsSelected: string[];
     }
   | { type: 'output.delta'; text: string }
   | { type: 'tool.started'; tool: string; builtIn: boolean }
@@ -92,6 +101,7 @@ export class AgentService {
   private readonly logger = new Logger(AgentService.name);
   private readonly provider: string;
   private readonly stateDir: string;
+  private readonly hermesConfig: HermesConfigTarget;
   private tail: Promise<void> = Promise.resolve();
 
   constructor(
@@ -100,6 +110,11 @@ export class AgentService {
   ) {
     this.provider = config.getOrThrow<string>('HERMES_PROVIDER');
     this.stateDir = config.getOrThrow<string>('EVAL_TOOLS_STATE_DIR');
+    const configPath = config.getOrThrow<string>('HERMES_CONFIG_PATH');
+    this.hermesConfig = {
+      configPath,
+      skillsDir: defaultSkillsDir(configPath),
+    };
   }
 
   async run(
@@ -110,15 +125,18 @@ export class AgentService {
     // immediately rather than waiting behind a suite.
     const model = this.resolveModel(dto.model);
     const toolsSelected = this.resolveTools(dto.tools);
+    const skillsSelected = this.resolveSkills(dto.skills);
 
     return this.serialise(() =>
-      this.runExclusive(dto, model, toolsSelected, options),
+      this.runExclusive(dto, model, toolsSelected, skillsSelected, options),
     );
   }
 
   // selection.json holds one selection at a time and the MCP server reads it
   // at the moment a tool is called, so two runs in flight would scope each
   // other's tools — silently, and with a plausible-looking answer either way.
+  // The skills axis is enforced the same way, by rewriting one key in the
+  // harness' own config before the run, so it needs the same single writer.
   // A suite drives dozens of runs through here while the single-run UI stays
   // live, so the guard belongs on this side rather than in each caller.
   private serialise<T>(work: () => Promise<T>): Promise<T> {
@@ -135,6 +153,7 @@ export class AgentService {
     dto: RunAgentDto,
     model: AgentModel,
     toolsSelected: string[],
+    skillsSelected: string[],
     options: AgentRunOptions,
   ): Promise<AgentRunResult> {
     // The caller may have left while this run sat in the queue.
@@ -146,21 +165,26 @@ export class AgentService {
     const deadline = AbortSignal.timeout(DEADLINE_MS);
     const startedAt = Date.now();
 
-    // Must land before the run starts: the MCP server reads this to decide
-    // which tools it will answer for this run.
+    // Both must land before the run starts: the MCP server reads the selection
+    // when a tool is called, and Hermes reads its own config when the turn
+    // begins. Neither needs a gateway restart — only MCP server registration
+    // is startup-only.
     publishSelection(this.stateDir, runId, toolsSelected);
+    publishSkills(this.hermesConfig, skillsSelected);
 
     options.onEvent?.({
       type: 'run.started',
       runId,
       model: model.id,
       toolsSelected,
+      skillsSelected,
     });
 
     const run = await this.execute(
       dto,
       model,
       toolsSelected,
+      skillsSelected,
       deadline,
       runId,
       options,
@@ -190,12 +214,27 @@ export class AgentService {
       });
     }
 
+    // A created skill lands in ~/.hermes/skills, where every later skills-on
+    // run would find it in its index. Hermes' `skills` toolset is indivisible,
+    // so the tool cannot be withheld; refusing the run is the only guard.
+    const skillWrites = skillWritesIn(toolsCalled);
+    if (skillWrites.length) {
+      this.log(`unscorable via [${skillWrites.join(',')}]`, runId, model);
+      throw new BadGatewayException({
+        message:
+          'The agent called skill_manage, so this run may have written a skill to ~/.hermes/skills that later runs would inherit. The run is not comparable and was discarded; remove any skill the agent created.',
+        skillWriteTools: skillWrites,
+        runId,
+      });
+    }
+
     this.log(`completed tools=[${toolsCalled.join(',')}]`, runId, model);
 
     return {
       output: run.output,
       model: model.id,
       toolsSelected,
+      skillsSelected,
       toolsCalled,
       toolEvents,
       evalToolCalls: readToolCalls(this.stateDir, runId),
@@ -236,10 +275,27 @@ export class AgentService {
     return [...new Set(ids)];
   }
 
+  // Omitting skills means none, the inverse of `tools`: the skills toolset
+  // changes the system prompt Hermes injects, so an unasked-for run has to get
+  // the behaviour it had before this axis existed.
+  private resolveSkills(ids: string[] | undefined): string[] {
+    if (!ids) return [];
+
+    const unknown = ids.filter((id) => !AGENT_SKILL_IDS.includes(id));
+    if (unknown.length) {
+      throw new BadRequestException(
+        `skills must be a subset of: ${AGENT_SKILL_IDS.join(', ')}`,
+      );
+    }
+
+    return [...new Set(ids)];
+  }
+
   private async execute(
     dto: RunAgentDto,
     model: AgentModel,
     toolsSelected: readonly string[],
+    skillsSelected: readonly string[],
     deadline: AbortSignal,
     runId: string,
     options: AgentRunOptions,
@@ -250,7 +306,7 @@ export class AgentService {
       return await this.client.run({
         model: model.id,
         provider: this.provider,
-        instructions: toolsSystemPrompt(toolsSelected),
+        instructions: toolsSystemPrompt(toolsSelected, skillsSelected),
         input: dto.input,
         signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
         onEvent: onEvent && ((event) => onEvent(toStreamEvent(event))),

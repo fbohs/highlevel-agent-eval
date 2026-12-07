@@ -26,10 +26,21 @@ mcp_servers:
 tools:
   tool_search:
     enabled: "off"
+platform_toolsets:
+  api_server:
+    - eval_tools
 ```
 
 `EVAL_TOOLS_STATE_DIR` must be the same absolute path as the backend's, because
 Hermes spawns this process with its own working directory.
+
+`platform_toolsets.api_server` is what restricts the agent to these two tools.
+Without the row the platform falls back to its `hermes-api-server` preset and
+the agent also gets terminal, file, browser, skills and memory, which makes
+every `noTools` task meaningless — with no error to say so. An explicit list is
+taken literally (`_explicit_toolsets` in `tools/toolsets.py` does no composite
+expansion), so anything else the eval needs has to be named here too; the
+skills axis adds `skills`. See the gateway section of the root `README.md`.
 
 `tools.tool_search.enabled: "off"` is required too: with it on, Hermes defers
 every MCP tool behind its `tool_search` / `tool_describe` / `tool_call` bridge
@@ -37,11 +48,15 @@ and the model reaches these tools blind, through a different argument shape.
 The backend rejects such a run instead of scoring it — see the gateway section
 of the root `README.md`.
 
-Then restart the gateway so it re-reads the config:
+Then restart the gateway so it discovers this server:
 
 ```sh
 hermes gateway restart
 ```
+
+Only the `mcp_servers` block needs that. `tools.tool_search`,
+`platform_toolsets` and the `skills` block are re-read per turn, which is what
+lets the backend rewrite the skills setting between runs.
 
 Hermes registers MCP tools as `mcp__<server>__<tool>` — **two** underscores on
 both joins, not the single ones its own docs' prefix table shows — so these

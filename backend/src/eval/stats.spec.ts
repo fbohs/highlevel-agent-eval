@@ -14,6 +14,7 @@ function result(overrides: Partial<AgentRunResult> = {}): AgentRunResult {
     output: 'ok',
     model: 'claude-opus-5',
     toolsSelected: [],
+    skillsSelected: [],
     toolsCalled: [],
     toolEvents: [],
     evalToolCalls: [],
