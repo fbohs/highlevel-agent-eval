@@ -78,6 +78,10 @@ const tokens = computed(() => {
           <dd>{{ run.result.toolsCalled.join(', ') || 'none' }}</dd>
         </div>
         <div>
+          <dt>Skills offered</dt>
+          <dd>{{ run.result.skillsSelected?.join(', ') || 'none' }}</dd>
+        </div>
+        <div>
           <dt>Latency</dt>
           <dd>{{ (run.result.latencyMs / 1000).toFixed(2) }}s</dd>
         </div>

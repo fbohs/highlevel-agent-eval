@@ -3,6 +3,7 @@ import { mount } from '@vue/test-utils'
 import RunView from '../views/RunView.vue'
 import {
   fetchModels,
+  fetchSkills,
   fetchTools,
   streamAgent,
   type AgentRunResult,
@@ -12,17 +13,21 @@ import {
 vi.mock('@/api/client', () => ({
   fetchModels: vi.fn<typeof fetchModels>(),
   fetchTools: vi.fn<typeof fetchTools>(),
+  fetchSkills: vi.fn<typeof fetchSkills>(),
   streamAgent: vi.fn<typeof streamAgent>(),
 }))
 
 const fetchModelsMock = vi.mocked(fetchModels)
 const fetchToolsMock = vi.mocked(fetchTools)
+const fetchSkillsMock = vi.mocked(fetchSkills)
 const streamAgentMock = vi.mocked(streamAgent)
 
 const MODELS = [
   { id: 'claude-opus-5', label: 'Claude Opus 5' },
   { id: 'claude-sonnet-5', label: 'Claude Sonnet 5' },
 ]
+
+const SKILLS = [{ id: 'order-ledger-conventions', label: 'Order ledger conventions' }]
 
 const TOOLS = [
   { id: 'get_order', label: 'Order lookup' },
@@ -57,7 +62,8 @@ const completes = () => replay({ type: 'run.completed', data: RESULT })
 const ready = (wrapper: ReturnType<typeof mount>) =>
   vi.waitFor(() => {
     expect(wrapper.findAll('option')).toHaveLength(2)
-    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(2)
+    // Two tools and one skill.
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(3)
   })
 
 describe('RunView', () => {
@@ -65,8 +71,10 @@ describe('RunView', () => {
     streamAgentMock.mockReset()
     fetchModelsMock.mockReset()
     fetchToolsMock.mockReset()
+    fetchSkillsMock.mockReset()
     fetchModelsMock.mockResolvedValue(MODELS)
     fetchToolsMock.mockResolvedValue(TOOLS)
+    fetchSkillsMock.mockResolvedValue(SKILLS)
   })
 
   it('disables submit until there is input', async () => {
@@ -97,10 +105,16 @@ describe('RunView', () => {
     expect(wrapper.findAll('fieldset label').map((l) => l.text())).toEqual([
       'Order lookup',
       'Calculator',
+      'Order ledger conventions',
     ])
-    for (const box of wrapper.findAll<HTMLInputElement>('input[type="checkbox"]')) {
+    for (const box of wrapper.findAll<HTMLInputElement>('input[value^="get_"], input[value="calculator"]')) {
       expect(box.element.checked).toBe(true)
     }
+    // Skills default off, the inverse of tools: turning the skills toolset on
+    // changes the system prompt Hermes injects.
+    expect(
+      wrapper.get<HTMLInputElement>('input[value="order-ledger-conventions"]').element.checked,
+    ).toBe(false)
   })
 
   it('sends the selected model and tools with the prompt', async () => {
@@ -115,7 +129,12 @@ describe('RunView', () => {
     await vi.waitFor(() => expect(wrapper.find('.result').exists()).toBe(true))
 
     expect(streamAgentMock).toHaveBeenCalledWith(
-      { input: 'hello', model: 'claude-sonnet-5', tools: ['get_order', 'calculator'] },
+      {
+        input: 'hello',
+        model: 'claude-sonnet-5',
+        tools: ['get_order', 'calculator'],
+        skills: [],
+      },
       expect.any(Function),
       expect.any(AbortSignal),
     )
@@ -222,7 +241,7 @@ describe('RunView', () => {
     await vi.waitFor(() => expect(wrapper.find('.result').exists()).toBe(true))
 
     expect(streamAgentMock).toHaveBeenCalledWith(
-      { input: 'status of A100?', model: 'claude-opus-5', tools: ['get_order'] },
+      { input: 'status of A100?', model: 'claude-opus-5', tools: ['get_order'], skills: [] },
       expect.any(Function),
       expect.any(AbortSignal),
     )
@@ -237,12 +256,36 @@ describe('RunView', () => {
     for (const box of wrapper.findAll('input[type="checkbox"]')) {
       await box.setValue(false)
     }
+
     await wrapper.get('textarea').setValue('capital of France?')
     await wrapper.get('form').trigger('submit')
     await vi.waitFor(() => expect(wrapper.find('.result').exists()).toBe(true))
 
     expect(streamAgentMock).toHaveBeenCalledWith(
-      { input: 'capital of France?', model: 'claude-opus-5', tools: [] },
+      { input: 'capital of France?', model: 'claude-opus-5', tools: [], skills: [] },
+      expect.any(Function),
+      expect.any(AbortSignal),
+    )
+  })
+
+  it('sends a skill selection, which turns the skills toolset on upstream', async () => {
+    completes()
+
+    const wrapper = mount(RunView)
+    await ready(wrapper)
+
+    await wrapper.get('input[value="order-ledger-conventions"]').setValue(true)
+    await wrapper.get('textarea').setValue('ledger reference for A100?')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.find('.result').exists()).toBe(true))
+
+    expect(streamAgentMock).toHaveBeenCalledWith(
+      {
+        input: 'ledger reference for A100?',
+        model: 'claude-opus-5',
+        tools: ['get_order', 'calculator'],
+        skills: ['order-ledger-conventions'],
+      },
       expect.any(Function),
       expect.any(AbortSignal),
     )

@@ -4,6 +4,7 @@ export interface RunAgentRequest {
   input: string
   model?: string
   tools?: string[]
+  skills?: string[]
 }
 
 export interface ToolCall {
@@ -26,6 +27,9 @@ export interface AgentRunResult {
   output: string
   model: string
   toolsSelected: string[]
+  // Absent on suites recorded before the skills axis existed, so every reader
+  // has to treat a missing value as "no skills".
+  skillsSelected?: string[]
   // Every tool the run called, built-ins included.
   toolsCalled: string[]
   toolEvents: ToolEvent[]
@@ -53,8 +57,18 @@ export function fetchTools(): Promise<AgentTool[]> {
   return send<AgentTool[]>('/agent/tools')
 }
 
+export function fetchSkills(): Promise<AgentTool[]> {
+  return send<AgentTool[]>('/agent/skills')
+}
+
 export type AgentStreamEvent =
-  | { type: 'run.started'; runId: string; model: string; toolsSelected: string[] }
+  | {
+      type: 'run.started'
+      runId: string
+      model: string
+      toolsSelected: string[]
+      skillsSelected: string[]
+    }
   | { type: 'output.delta'; text: string }
   | { type: 'tool.started'; tool: string; builtIn: boolean }
   | ({ type: 'tool.completed' } & ToolEvent)

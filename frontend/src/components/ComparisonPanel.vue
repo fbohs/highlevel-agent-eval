@@ -6,7 +6,13 @@ const props = defineProps<{
   configs: EvalConfig[]
 }>()
 
-const label = (id: string) => props.configs.find((config) => config.id === id)?.label ?? id
+const configOf = (id: string) => props.configs.find((config) => config.id === id) ?? null
+
+const label = (id: string) => configOf(id)?.label ?? id
+
+// The new axis is the one a reader cannot infer from a label, and with paired
+// arms differing only in it, it has to be legible beside the pass rate.
+const skills = (id: string) => configOf(id)?.skills.join(', ') || 'off'
 
 const percent = (rate: number | null) => (rate === null ? '—' : `${Math.round(rate * 100)}%`)
 
@@ -35,6 +41,7 @@ function headline(comparison: Comparison): string {
         <thead>
           <tr>
             <th class="name">Configuration</th>
+            <th class="name">Skills</th>
             <th>Pass rate</th>
             <th>95% interval</th>
             <th>Scored</th>
@@ -46,6 +53,7 @@ function headline(comparison: Comparison): string {
         <tbody>
           <tr v-for="stats in summary.configs" :key="stats.configId">
             <th class="name">{{ label(stats.configId) }}</th>
+            <td class="name skills">{{ skills(stats.configId) }}</td>
             <td class="rate">{{ percent(stats.passRate) }}</td>
             <td>{{ interval(stats) }}</td>
             <td>{{ stats.passed }}/{{ stats.n }}</td>
@@ -93,7 +101,7 @@ function headline(comparison: Comparison): string {
   margin-top: 2rem;
 }
 
-/* Seven columns of numbers: a narrow window scrolls the table, not the page. */
+/* Eight columns: a narrow window scrolls the table, not the page. */
 .scroll {
   overflow-x: auto;
 }
@@ -138,6 +146,11 @@ thead .name {
 
 .warn {
   color: #a16207;
+}
+
+.skills {
+  font-size: 0.75rem;
+  color: #52525b;
 }
 
 .pairs {

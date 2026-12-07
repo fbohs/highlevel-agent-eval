@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import {
   fetchModels,
+  fetchSkills,
   fetchTools,
   streamAgent,
   type AgentModel,
@@ -18,6 +19,12 @@ const models = ref<AgentModel[]>([])
 const tools = ref<AgentTool[]>([])
 const selectedTools = ref<string[]>([])
 
+const skills = ref<AgentTool[]>([])
+// Unselected by default, the inverse of tools: enabling the skills toolset
+// changes the system prompt Hermes injects, so a plain run should not get it
+// without asking.
+const selectedSkills = ref<string[]>([])
+
 const loading = ref(false)
 const output = ref('')
 const spans = ref<TraceSpan[]>([])
@@ -30,12 +37,17 @@ let inFlight: AbortController | null = null
 // rather than from hardcoded lists that could drift out of sync.
 onMounted(async () => {
   try {
-    const [loadedModels, loadedTools] = await Promise.all([fetchModels(), fetchTools()])
+    const [loadedModels, loadedTools, loadedSkills] = await Promise.all([
+      fetchModels(),
+      fetchTools(),
+      fetchSkills(),
+    ])
 
     models.value = loadedModels
     model.value = loadedModels[0]?.id ?? ''
     tools.value = loadedTools
     selectedTools.value = loadedTools.map((tool) => tool.id)
+    skills.value = loadedSkills
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Could not load catalogues'
   }
@@ -58,6 +70,7 @@ async function submit() {
         // Always sent: an empty selection is meaningful, so it must not be
         // confused with "omitted", which enables every tool.
         tools: selectedTools.value,
+        skills: selectedSkills.value,
       },
       (event) => {
         switch (event.type) {
@@ -128,6 +141,19 @@ function cancel() {
           <input v-model="selectedTools" type="checkbox" :value="tool.id" />
           {{ tool.label }}
         </label>
+      </fieldset>
+
+      <fieldset :disabled="!skills.length">
+        <legend>Skills</legend>
+        <label v-for="skill in skills" :key="skill.id" class="tool">
+          <input v-model="selectedSkills" type="checkbox" :value="skill.id" />
+          {{ skill.label }}
+        </label>
+        <p class="aside">
+          Selecting any skill turns on Hermes' skills toolset for the run, which rewrites one key
+          in its config. The suite's own arms set this themselves — it is part of the configuration
+          being compared, not a choice there.
+        </p>
       </fieldset>
 
       <div class="actions">
@@ -213,6 +239,13 @@ legend {
   justify-content: start;
   align-items: center;
   gap: 0.5rem;
+}
+
+.aside {
+  margin: 0.375rem 0 0;
+  font-size: 0.75rem;
+  color: #71717a;
+  max-width: 32rem;
 }
 
 .actions {
