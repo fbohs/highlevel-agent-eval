@@ -20,6 +20,7 @@ import type { SseResponse } from '../common/sse.js';
 import { openSseStream } from '../common/sse.js';
 import { RunAgentDto } from './dto/run-agent.dto.js';
 import { AgentModelSummary, agentModelCatalogue } from './models.js';
+import { AgentSkillSummary, agentSkillCatalogue } from './skills.js';
 import { AgentToolSummary, agentToolCatalogue } from './tools/order-tools.js';
 
 type StreamFrame =
@@ -41,6 +42,11 @@ export class AgentController {
   @Get('tools')
   tools(): { data: AgentToolSummary[] } {
     return { data: agentToolCatalogue() };
+  }
+
+  @Get('skills')
+  skills(): { data: AgentSkillSummary[] } {
+    return { data: agentSkillCatalogue() };
   }
 
   @Post('run')

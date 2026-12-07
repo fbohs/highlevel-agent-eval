@@ -1,5 +1,11 @@
 import type { ConfigService } from '@nestjs/config';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentService, RunAbortedError } from './agent.service.js';
@@ -25,17 +31,62 @@ function hermesRun(overrides: Partial<HermesRun> = {}): HermesRun {
   };
 }
 
+// Stands in for ~/.hermes/config.yaml: the one key the backend rewrites per
+// arm, plus comments and unrelated keys the rewrite has to leave alone.
+const HERMES_CONFIG = `# Hermes Agent CLI Configuration
+_config_version: 56
+
+skills:
+  # Nudge the agent to create skills after complex tasks.
+  creation_nudge_interval: 15
+
+model:
+  default: "claude-sonnet-5"
+
+platform_toolsets:
+  cli: []
+  telegram: [hermes-telegram]
+  api_server:
+    - eval_tools
+  # Plugin platforms need no row.
+
+mcp_servers:
+  eval_tools:
+    command: "node"
+    supports_parallel_tool_calls: true
+`;
+
 function setup() {
   const run = vi.fn<(...args: never[]) => Promise<HermesRun>>();
   const client = { run } as unknown as HermesRunsClient;
   const stateDir = mkdtempSync(join(tmpdir(), 'eval-tools-'));
+  const hermesHome = mkdtempSync(join(tmpdir(), 'hermes-home-'));
+  const configPath = join(hermesHome, 'config.yaml');
+  writeFileSync(configPath, HERMES_CONFIG);
+  // Two local skills, one nested under a category, as the real dir is: the
+  // rewrite has to find both to keep them out of the eval's skill index.
+  for (const relative of ['own-skill', 'category/nested-skill']) {
+    mkdirSync(join(hermesHome, 'skills', relative), { recursive: true });
+    writeFileSync(join(hermesHome, 'skills', relative, 'SKILL.md'), '# x\n');
+  }
   const config = {
-    getOrThrow: vi.fn((key: string) =>
-      key === 'EVAL_TOOLS_STATE_DIR' ? stateDir : PROVIDER,
-    ),
+    getOrThrow: vi.fn((key: string) => {
+      if (key === 'EVAL_TOOLS_STATE_DIR') return stateDir;
+      if (key === 'HERMES_CONFIG_PATH') return configPath;
+      return PROVIDER;
+    }),
   } as unknown as ConfigService;
 
-  return { run, stateDir, service: new AgentService(client, config) };
+  return {
+    run,
+    stateDir,
+    configPath,
+    service: new AgentService(client, config),
+  };
+}
+
+function hermesConfig(configPath: string) {
+  return readFileSync(configPath, 'utf8');
 }
 
 function requestAt(run: ReturnType<typeof vi.fn>, index: number) {
@@ -433,6 +484,7 @@ describe('AgentService', () => {
       runId: result.runId,
       model: DEFAULT_MODEL,
       toolsSelected: ALL_TOOLS,
+      skillsSelected: [],
     });
     expect(seen.slice(1)).toEqual([
       { type: 'output.delta', text: 'One' },
@@ -498,5 +550,150 @@ describe('AgentService', () => {
 
     await expect(pending).rejects.toMatchObject({ status: 504 });
     vi.restoreAllMocks();
+  });
+  it('leaves the skills toolset off for a run that did not ask for it', async () => {
+    const { run, service, configPath } = setup();
+    run.mockResolvedValue(hermesRun());
+
+    const result = await service.run({ input: 'hello' });
+
+    // The inverse of `tools`, where omitting means all of them: the skills
+    // toolset changes the system prompt Hermes injects, so an unasked-for run
+    // has to behave as it did before this axis existed.
+    expect(result.skillsSelected).toEqual([]);
+    expect(hermesConfig(configPath)).toContain(
+      'api_server:\n    - eval_tools\n',
+    );
+    expect(hermesConfig(configPath)).not.toContain('external_dirs');
+    expect(requestAt(run, 0).instructions).not.toContain('skills_list');
+  });
+
+  it('turns the skills toolset on in the harness config for a skills run', async () => {
+    const { run, service, configPath } = setup();
+    run.mockResolvedValue(hermesRun());
+
+    const result = await service.run({
+      input: 'ledger reference for A100?',
+      skills: ['order-ledger-conventions'],
+    });
+
+    expect(result.skillsSelected).toEqual(['order-ledger-conventions']);
+
+    const patched = hermesConfig(configPath);
+    // An explicit list means named keys only — no composite expansion — so the
+    // skills toolset has to be named alongside eval_tools or the skill index
+    // in Hermes' own system prompt comes back empty.
+    expect(patched).toContain('api_server:\n    - eval_tools\n    - skills\n');
+    expect(patched).toContain('eval-skills');
+    expect(patched).toContain('creation_nudge_interval: 0');
+    // Prompt text that varies with the iteration count is not something a
+    // comparison can carry, and the host's own skills are not part of the arm.
+    expect(patched).toMatch(
+      /platform_disabled:\s*\n\s+api_server:\s*\n\s+- nested-skill\s*\n\s+- own-skill/,
+    );
+    expect(requestAt(run, 0).instructions).toContain('skills_list');
+    expect(requestAt(run, 0).instructions).toContain('Never call skill_manage');
+  });
+
+  it('patches the harness config without disturbing the rest of it', async () => {
+    const { run, service, configPath } = setup();
+    run.mockResolvedValue(hermesRun());
+
+    await service.run({ input: 'x', skills: ['order-ledger-conventions'] });
+    await service.run({ input: 'x' });
+
+    // It is the user's global config: a rewrite that dropped a comment or an
+    // unrelated key would be hostile, and the damage would only show up as
+    // some other Hermes feature quietly changing behaviour.
+    const patched = hermesConfig(configPath);
+    expect(patched).toContain('# Hermes Agent CLI Configuration');
+    expect(patched).toContain('# Nudge the agent to create skills');
+    expect(patched).toContain('_config_version: 56');
+    expect(patched).toContain('default: "claude-sonnet-5"');
+    expect(patched).toContain('supports_parallel_tool_calls: true');
+    expect(patched).toContain('telegram: [hermes-telegram]');
+    // Off again: only the toolset list goes back, because the remaining keys
+    // are inert without the skills tools and were not ours to delete.
+    expect(patched).toContain('api_server:\n    - eval_tools\n  #');
+  });
+
+  it('keeps the original config as a backup, taken once', async () => {
+    const { run, service, configPath } = setup();
+    run.mockResolvedValue(hermesRun());
+
+    await service.run({ input: 'x', skills: ['order-ledger-conventions'] });
+    const backup = readFileSync(`${configPath}.eval-backup`, 'utf8');
+    await service.run({ input: 'x' });
+
+    // Refreshed per write it would be a copy of our own last patch rather
+    // than the file as the user left it.
+    expect(backup).toBe(HERMES_CONFIG);
+    expect(readFileSync(`${configPath}.eval-backup`, 'utf8')).toBe(
+      HERMES_CONFIG,
+    );
+  });
+
+  it('leaves the config untouched when the arm needs no change', async () => {
+    const { run, service, configPath } = setup();
+    run.mockResolvedValue(hermesRun());
+
+    await service.run({ input: 'x' });
+    const first = statSync(configPath).mtimeMs;
+    await service.run({ input: 'x' });
+
+    // A suite is dozens of runs on one arm; rewriting an identical file each
+    // time is only a chance for the harness to read a torn one.
+    expect(statSync(configPath).mtimeMs).toBe(first);
+  });
+
+  it('disables a fixture skill the run did not select, by name', async () => {
+    const { run, service, configPath } = setup();
+    run.mockResolvedValue(hermesRun());
+
+    await service.run({ input: 'x', skills: [] });
+    // Verified against the live harness: a name in platform_disabled is absent
+    // from skills_list whichever tier it came from, external dirs included.
+    // That is what makes a narrower-than-the-whole-directory selection real
+    // rather than claimed, because Hermes indexes an external dir whole.
+    expect(hermesConfig(configPath)).not.toContain('order-ledger-conventions');
+
+    await service.run({ input: 'x', skills: ['order-ledger-conventions'] });
+    const on = hermesConfig(configPath);
+    expect(on).toContain('external_dirs');
+    expect(on).not.toMatch(/- order-ledger-conventions/);
+  });
+
+  it('refuses to score a run that called skill_manage', async () => {
+    const { run, service } = setup();
+    run.mockResolvedValue(
+      hermesRun({
+        toolEvents: [
+          { tool: 'skills_list', durationMs: 4, isError: false },
+          { tool: 'skill_manage', durationMs: 9, isError: false },
+        ],
+      }),
+    );
+
+    // Hermes' skills toolset is indivisible, so skill_manage cannot be
+    // withheld. A skill it created lands in ~/.hermes/skills, where every
+    // later skills-on run would find it: cross-run state, and a run that is
+    // no more comparable than a bridged one.
+    await expect(
+      service.run({
+        input: 'ledger reference for A100?',
+        skills: ['order-ledger-conventions'],
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      response: { skillWriteTools: ['skill_manage'] },
+    });
+  });
+
+  it('rejects a skill outside the catalogue', async () => {
+    const { service } = setup();
+
+    await expect(
+      service.run({ input: 'hello', skills: ['make-me-a-sandwich'] }),
+    ).rejects.toMatchObject({ status: 400 });
   });
 });

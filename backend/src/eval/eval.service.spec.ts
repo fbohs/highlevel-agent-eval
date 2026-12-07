@@ -38,6 +38,7 @@ function result(dto: RunAgentDto): AgentRunResult {
     ...answer,
     model: dto.model ?? 'claude-opus-5',
     toolsSelected: dto.tools ?? [],
+    skillsSelected: dto.skills ?? [],
     toolEvents: [],
     evalToolCalls: [],
     runId: `run-${dto.model}-${dto.input.slice(0, 8)}`,
@@ -86,6 +87,7 @@ describe('EvalService', () => {
         input: input('order-status'),
         model: 'claude-opus-5',
         tools: ['get_order'],
+        skills: [],
       },
       expect.objectContaining({}),
     );
@@ -259,15 +261,38 @@ describe('EvalService', () => {
     expect(suite.completedAt).not.toBeNull();
   });
 
-  it('defaults to every configuration and task at three repeats', async () => {
+  it('defaults to every configuration and task at one repeat', async () => {
     const { service } = setup();
 
     const { suite } = await service.runSuite({});
 
-    expect(suite.repeats).toBe(3);
-    expect(suite.configIds).toHaveLength(3);
-    expect(suite.taskIds).toHaveLength(12);
-    expect(suite.total).toBe(108);
+    // One repeat, not three: the comparison is paired over tasks, so repeating
+    // a task multiplies what a suite costs without moving the p-value floor.
+    expect(suite.repeats).toBe(1);
+    expect(suite.configIds).toHaveLength(5);
+    expect(suite.taskIds).toHaveLength(18);
+    expect(suite.total).toBe(90);
+  });
+
+  it(`carries the configuration's skill selection into the run it records`, async () => {
+    const { service } = setup();
+
+    const { suite } = await service.runSuite({
+      configs: ['haiku-both-tools', 'haiku-both-tools-skills'],
+      tasks: ['order-status'],
+      repeats: 1,
+    });
+
+    // The paired arms differ in nothing else, so a suite file that did not
+    // record the skill selection could not say which arm a run belonged to
+    // beyond its id.
+    const bySkills = Object.fromEntries(
+      suite.runs.map((run) => [run.configId, run.result?.skillsSelected]),
+    );
+    expect(bySkills).toEqual({
+      'haiku-both-tools': [],
+      'haiku-both-tools-skills': ['order-ledger-conventions'],
+    });
   });
 
   it('rejects an unknown configuration with 400', async () => {
