@@ -366,6 +366,24 @@ curl -N -X POST http://127.0.0.1:3000/api/v1/agent/run/stream \
 Use `127.0.0.1`, not `localhost` — `HOST` binds IPv4 loopback only, and
 `localhost` often resolves to `::1` first.
 
+Both routes record the run they drove, so an answer survives a page refresh.
+`GET /api/v1/agent/runs` lists what has been recorded, newest first, as an
+index of id, time, prompt preview, model, status, latency and usage;
+`GET /api/v1/agent/runs/:id` returns the whole thing — the request as asked,
+the full result with its trace and tool payloads, or the error it failed with.
+Each is one JSON file under `EVAL_RUNS_DIR`.
+
+Two things are deliberately not recorded. A run the caller abandoned is
+dropped, because a cancelled run is not evidence about anything. And a run
+driven by a suite never lands here: the suite stores it, and writing it twice
+would make two sources of truth out of one run. Failures *are* recorded — a
+refused bridge run and a gateway timeout are exactly the outcomes worth being
+able to look at again.
+
+```bash
+curl http://127.0.0.1:3000/api/v1/agent/runs
+```
+
 ### The evaluation
 
 A **task** is a prompt plus the assertions that decide whether a run of it
@@ -554,8 +572,14 @@ unchecked, tools checked, matching what omitting each means on the API. The
 memory fieldset says why selecting none is not the same as leaving the store
 alone.
 
-**Suite** picks configurations, which skills and memories a variant arm gets,
-and a repeat count, then fills a task × config
+Every run started here is recorded, so **Earlier run** reopens one: the output,
+the trace with each tool call's arguments and result, and the form restored to
+what the run was asked — so running again repeats it rather than making you
+reconstruct the selection from the trace. Suite runs are not offered here; a
+suite keeps its own under the other tab.
+
+**Suite** picks the models to compare and the tools, skills and memory every
+arm shares, and a repeat count, then fills a task × config
 matrix as each run is scored — one cell per repeat, green pass, red fail, amber
 unscorable. Below it, pass rates with their intervals and the head-to-head
 verdict. Selecting any cell opens that run: the checks it applied, what each one

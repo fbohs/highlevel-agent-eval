@@ -282,13 +282,25 @@ calls `load()` per file — reading and `JSON.parse`-ing every run of every suit
 — just to produce an index entry containing counts and ids. A hundred full
 suites is ~12 MB of parsing per request.
 
+**`GET /agent/runs` has the same flaw, and a worse exposure to it.**
+`RunStore.list()` parses every recorded run to build an index of previews.
+A run is ~1 KB against a suite's ~30 KB, so each file is cheaper — but a
+single run takes seconds to create where a suite takes minutes, so the
+directory grows far faster. Nothing prunes it and there is no cap: the
+listing degrades in proportion to how much the single-run tab has been used,
+and the only remedy today is deleting files by hand.
+
 **The frontend holds a whole suite in memory and renders a cell per repeat.**
 At the cap (3 models × 24 tasks × 10 repeats) that is 720 runs with their full
 results — roughly 830 KB through SSE and 720 cells in the matrix. Untested at
 that size.
 
-**Single runs are not persisted at all.** Only suites are written. A single run
-through the UI exists for the lifetime of the page.
+**A recorded run is a snapshot, not a reproduction.** Reopening one restores
+the request and the result, and the form is restored with it so the run can be
+repeated — but repeating it runs the model again. Nothing about a stored run is
+replayed through the harness, and nothing guarantees the same answer: model
+output is not deterministic, and the fixtures, the catalogues and the harness
+config may all have moved since.
 
 ## 7. Operational and security
 

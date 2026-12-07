@@ -70,6 +70,45 @@ export function fetchMemories(): Promise<AgentTool[]> {
   return send<AgentTool[]>('/agent/memories')
 }
 
+// A run as it was asked for. The result carries the resolved selection, but a
+// failed run has no result and still has to say what it was asked to do.
+export interface StoredRunRequest {
+  input: string
+  model?: string
+  tools?: string[]
+  skills?: string[]
+  memories?: string[]
+}
+
+export interface StoredRun {
+  id: string
+  createdAt: string
+  request: StoredRunRequest
+  result: AgentRunResult | null
+  error: { statusCode: number; message: string } | null
+}
+
+export interface StoredRunIndexEntry {
+  id: string
+  createdAt: string
+  // Truncated by the backend — enough to recognise a run in the picker.
+  input: string
+  model: string | null
+  status: 'completed' | 'failed'
+  latencyMs: number | null
+  usage: AgentRunResult['usage']
+}
+
+// Only runs driven from the single-run surface are recorded here; a suite
+// stores its own.
+export function fetchRuns(): Promise<StoredRunIndexEntry[]> {
+  return send<StoredRunIndexEntry[]>('/agent/runs')
+}
+
+export function fetchRun(id: string): Promise<StoredRun> {
+  return send<StoredRun>(`/agent/runs/${id}`)
+}
+
 export type AgentStreamEvent =
   | {
       type: 'run.started'
