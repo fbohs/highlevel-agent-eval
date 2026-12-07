@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { Comparison, EvalConfig, SuiteSummary } from '@/api/eval'
 
 const props = defineProps<{
@@ -6,13 +7,20 @@ const props = defineProps<{
   configs: EvalConfig[]
 }>()
 
-const configOf = (id: string) => props.configs.find((config) => config.id === id) ?? null
+const label = (id: string) => props.configs.find((config) => config.id === id)?.label ?? id
 
-const label = (id: string) => configOf(id)?.label ?? id
+// Stated once rather than as three columns repeating the same values: every
+// arm shares them, and a reader still cannot infer them from a model name.
+const context = computed(() => {
+  const [first] = props.configs
+  if (!first) return null
 
-// The new axis is the one a reader cannot infer from a label, and with paired
-// arms differing only in it, it has to be legible beside the pass rate.
-const skills = (id: string) => configOf(id)?.skills.join(', ') || 'off'
+  return {
+    tools: first.tools.join(', ') || 'none',
+    skills: first.skills.join(', ') || 'off',
+    memory: first.memories.join(', ') || 'off',
+  }
+})
 
 const percent = (rate: number | null) => (rate === null ? '—' : `${Math.round(rate * 100)}%`)
 
@@ -36,12 +44,16 @@ function headline(comparison: Comparison): string {
   <section class="comparison">
     <h3>Pass rates</h3>
 
+    <p v-if="context" class="context">
+      Every arm ran with tools: <b>{{ context.tools }}</b> · skills: <b>{{ context.skills }}</b> ·
+      memory: <b>{{ context.memory }}</b>. Only the model differs.
+    </p>
+
     <div class="scroll">
       <table>
         <thead>
           <tr>
-            <th class="name">Configuration</th>
-            <th class="name">Skills</th>
+            <th class="name">Model</th>
             <th>Pass rate</th>
             <th>95% interval</th>
             <th>Scored</th>
@@ -53,7 +65,6 @@ function headline(comparison: Comparison): string {
         <tbody>
           <tr v-for="stats in summary.configs" :key="stats.configId">
             <th class="name">{{ label(stats.configId) }}</th>
-            <td class="name skills">{{ skills(stats.configId) }}</td>
             <td class="rate">{{ percent(stats.passRate) }}</td>
             <td>{{ interval(stats) }}</td>
             <td>{{ stats.passed }}/{{ stats.n }}</td>
@@ -101,7 +112,7 @@ function headline(comparison: Comparison): string {
   margin-top: 2rem;
 }
 
-/* Eight columns: a narrow window scrolls the table, not the page. */
+/* Seven columns: a narrow window scrolls the table, not the page. */
 .scroll {
   overflow-x: auto;
 }
@@ -148,8 +159,9 @@ thead .name {
   color: #a16207;
 }
 
-.skills {
-  font-size: 0.75rem;
+.context {
+  margin: 0 0 0.5rem;
+  font-size: 0.8125rem;
   color: #52525b;
 }
 

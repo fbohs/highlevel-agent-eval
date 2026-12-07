@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import {
+  fetchMemories,
   fetchModels,
   fetchSkills,
   fetchTools,
@@ -25,6 +26,12 @@ const skills = ref<AgentTool[]>([])
 // without asking.
 const selectedSkills = ref<string[]>([])
 
+const memories = ref<AgentTool[]>([])
+// Unselected by default for a blunter reason than skills: selecting nothing
+// pins Hermes' memory store empty, and that is what keeps a run from quietly
+// inheriting whatever the host has saved there.
+const selectedMemories = ref<string[]>([])
+
 const loading = ref(false)
 const output = ref('')
 const spans = ref<TraceSpan[]>([])
@@ -33,14 +40,15 @@ const error = ref<string | null>(null)
 
 let inFlight: AbortController | null = null
 
-// The backend owns both catalogues, so the pickers are populated from it
+// The backend owns every catalogue, so the pickers are populated from it
 // rather than from hardcoded lists that could drift out of sync.
 onMounted(async () => {
   try {
-    const [loadedModels, loadedTools, loadedSkills] = await Promise.all([
+    const [loadedModels, loadedTools, loadedSkills, loadedMemories] = await Promise.all([
       fetchModels(),
       fetchTools(),
       fetchSkills(),
+      fetchMemories(),
     ])
 
     models.value = loadedModels
@@ -48,6 +56,7 @@ onMounted(async () => {
     tools.value = loadedTools
     selectedTools.value = loadedTools.map((tool) => tool.id)
     skills.value = loadedSkills
+    memories.value = loadedMemories
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Could not load catalogues'
   }
@@ -71,6 +80,7 @@ async function submit() {
         // confused with "omitted", which enables every tool.
         tools: selectedTools.value,
         skills: selectedSkills.value,
+        memories: selectedMemories.value,
       },
       (event) => {
         switch (event.type) {
@@ -150,9 +160,22 @@ function cancel() {
           {{ skill.label }}
         </label>
         <p class="aside">
-          Selecting any skill turns on Hermes' skills toolset for the run, which rewrites one key
-          in its config. The suite's own arms set this themselves — it is part of the configuration
-          being compared, not a choice there.
+          Selecting any skill turns on Hermes' skills toolset for the run, which rewrites one key in
+          its config.
+        </p>
+      </fieldset>
+
+      <fieldset :disabled="!memories.length">
+        <legend>Memory</legend>
+        <label v-for="memory in memories" :key="memory.id" class="tool">
+          <input v-model="selectedMemories" type="checkbox" :value="memory.id" />
+          {{ memory.label }}
+        </label>
+        <p class="aside">
+          Read-only: the agent is given these notes, and has no tool to write one. Selecting none
+          pins Hermes' memory store empty for the run — Hermes injects whatever is in it whether or
+          not the memory toolset is on, so leaving it alone would hand the run the host's own saved
+          facts.
         </p>
       </fieldset>
 
@@ -193,9 +216,11 @@ function cancel() {
   gap: 1rem;
 }
 
+/* The page is as wide as the suite's, so the form is capped rather than
+   stretched: a text field the width of a comparison matrix is unreadable. */
 form {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 34rem);
   gap: 1rem;
 }
 
@@ -258,6 +283,12 @@ legend {
 details {
   margin-top: 1rem;
   font-size: 0.875rem;
+  /* The raw run's JSON is one long unbroken line. minmax(0, 1fr) caps the
+     track, but a grid item still floors at its own min-content width unless
+     told otherwise, and <details> is the item here — the <pre> that scrolls is
+     a level below it. Without this the item outgrows the track and the page
+     scrolls sideways instead of the <pre>. */
+  min-width: 0;
 }
 
 summary {
@@ -269,14 +300,13 @@ summary {
 .result {
   background: #f4f4f5;
   padding: 1rem;
-  overflow-x: auto;
-}
-
-.output {
+  /* Both wrap rather than scroll. pre-wrap breaks on spaces only, and both of
+     these carry long unbroken tokens — a url or an id in an answer, a single
+     JSON line in the raw run — so anywhere is what actually keeps them inside
+     the column. */
   white-space: pre-wrap;
-  /* pre-wrap breaks on spaces only, and an answer can carry a long unbroken
-     token — a url, an id. */
   overflow-wrap: anywhere;
+  overflow-x: auto;
 }
 
 .caret {

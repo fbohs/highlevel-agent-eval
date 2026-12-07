@@ -1,8 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { fetchSkills, type AgentTool } from '@/api/client'
 import {
-  fetchEvalConfigs,
+  fetchMemories,
+  fetchModels,
+  fetchSkills,
+  fetchTools,
+  type AgentModel,
+  type AgentTool,
+} from '@/api/client'
+import {
   fetchEvalTasks,
   fetchSuite,
   fetchSuites,
@@ -19,13 +25,22 @@ import RunInspector from '@/components/RunInspector.vue'
 import SuiteMatrix from '@/components/SuiteMatrix.vue'
 
 const tasks = ref<EvalTask[]>([])
-const configs = ref<EvalConfig[]>([])
-const selectedConfigs = ref<string[]>([])
+
+// The arms. Every other selection below is shared by all of them, so a
+// head-to-head differs in the model and nothing else.
+const models = ref<AgentModel[]>([])
+const selectedModels = ref<string[]>([])
+
+// The three context axes, selected exactly as a single run selects them —
+// including the defaults, which are not symmetrical: tools start on, skills
+// and memory start off.
+const tools = ref<AgentTool[]>([])
+const selectedTools = ref<string[]>([])
 const skills = ref<AgentTool[]>([])
-// All of them: an arm declares whether it has skills, and this only narrows
-// what "has skills" means. Unchecking one takes it out of every arm, which is
-// how you see what that skill was worth.
 const selectedSkills = ref<string[]>([])
+const memories = ref<AgentTool[]>([])
+const selectedMemories = ref<string[]>([])
+
 const repeats = ref(1)
 
 const loading = ref(false)
@@ -41,17 +56,23 @@ let inFlight: AbortController | null = null
 
 onMounted(async () => {
   try {
-    const [loadedTasks, loadedConfigs, loadedSkills] = await Promise.all([
-      fetchEvalTasks(),
-      fetchEvalConfigs(),
-      fetchSkills(),
-    ])
+    const [loadedTasks, loadedModels, loadedTools, loadedSkills, loadedMemories] =
+      await Promise.all([
+        fetchEvalTasks(),
+        fetchModels(),
+        fetchTools(),
+        fetchSkills(),
+        fetchMemories(),
+      ])
 
     tasks.value = loadedTasks
-    configs.value = loadedConfigs
-    selectedConfigs.value = loadedConfigs.map((config) => config.id)
+    models.value = loadedModels
+    // Every model, because a comparison of one arm is not a comparison.
+    selectedModels.value = loadedModels.map((model) => model.id)
+    tools.value = loadedTools
+    selectedTools.value = loadedTools.map((tool) => tool.id)
     skills.value = loadedSkills
-    selectedSkills.value = loadedSkills.map((skill) => skill.id)
+    memories.value = loadedMemories
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Could not load the eval catalogues'
   }
@@ -68,7 +89,27 @@ async function refreshPast() {
   }
 }
 
-const planned = computed(() => selectedConfigs.value.length * tasks.value.length * repeats.value)
+const planned = computed(() => selectedModels.value.length * tasks.value.length * repeats.value)
+
+// What the next suite would run, so the matrix has its shape before the first
+// result arrives. The same objects the backend builds, derived from the form.
+const plannedConfigs = computed<EvalConfig[]>(() =>
+  selectedModels.value.flatMap((id) => {
+    const model = models.value.find((option) => option.id === id)
+    return model
+      ? [
+          {
+            id: model.id,
+            label: model.label,
+            model: model.id,
+            tools: [...selectedTools.value],
+            skills: [...selectedSkills.value],
+            memories: [...selectedMemories.value],
+          },
+        ]
+      : []
+  }),
+)
 
 // A suite pins what it ran, so the matrix follows the suite once there is one
 // and the form only governs the next one.
@@ -78,26 +119,29 @@ const shownTasks = computed(() =>
     : tasks.value,
 )
 
-const shownConfigs = computed(() => {
-  const ids = suite.value ? suite.value.configIds : selectedConfigs.value
-  const shown = ids.flatMap((id) => configs.value.filter((config) => config.id === id))
+// A suite carries its own arms: they were built from the request, not picked
+// from a catalogue this view could look them up in. Suites recorded before
+// that have only ids, and showing the id alone is the honest fallback — the
+// arm it names no longer exists here.
+const shownConfigs = computed<EvalConfig[]>(() => {
+  if (!suite.value) return plannedConfigs.value
 
-  // A suite may have narrowed an arm's skills, and only the runs know which
-  // ones it actually got. Reporting the catalogue's declaration instead would
-  // caption a comparison with a skill that was never in play.
-  return suite.value
-    ? shown.map((config) => ({ ...config, skills: ranWith(config.id) ?? config.skills }))
-    : shown
+  return (
+    suite.value.configs ??
+    suite.value.configIds.map((id) => ({
+      id,
+      label: id,
+      model: id,
+      tools: [],
+      skills: [],
+      memories: [],
+    }))
+  )
 })
-
-function ranWith(configId: string): string[] | null {
-  const run = runs.value.find((item) => item.configId === configId && item.result)
-  return run?.result?.skillsSelected ?? null
-}
 
 const taskOf = (run: SuiteRun) => tasks.value.find((task) => task.id === run.taskId) ?? null
 const configOf = (run: SuiteRun) =>
-  configs.value.find((config) => config.id === run.configId) ?? null
+  shownConfigs.value.find((config) => config.id === run.configId) ?? null
 
 async function start() {
   loading.value = true
@@ -113,8 +157,12 @@ async function start() {
   try {
     await streamSuite(
       {
-        configs: selectedConfigs.value,
+        models: selectedModels.value,
+        // Always sent, all three: an empty selection is meaningful, so it must
+        // not be confused with "omitted", which enables every tool.
+        tools: selectedTools.value,
         skills: selectedSkills.value,
+        memories: selectedMemories.value,
         repeats: repeats.value,
       },
       (event) => {
@@ -179,18 +227,30 @@ async function open(id: string) {
     <h2>Suite</h2>
 
     <form @submit.prevent="start">
-      <fieldset :disabled="!configs.length || loading">
-        <legend>Configurations</legend>
-        <label v-for="config in configs" :key="config.id" class="config">
-          <input v-model="selectedConfigs" type="checkbox" :value="config.id" />
-          {{ config.label }}
-          <!-- The three axes spelled out: paired arms differ in one of them,
-               and a label alone does not say which. -->
-          <span class="axes">
-            {{ config.model }} · tools: {{ config.tools.join(', ') || 'none' }} · skills:
-            {{ config.skills.join(', ') || 'none' }}
-          </span>
+      <fieldset :disabled="!models.length || loading">
+        <legend>Models</legend>
+        <label v-for="option in models" :key="option.id" class="config">
+          <input v-model="selectedModels" type="checkbox" :value="option.id" />
+          {{ option.label }}
+          <span class="axes">{{ option.id }}</span>
         </label>
+        <p class="aside">
+          One arm per model. Everything below is shared by every arm, so a head-to-head differs in
+          the model and nothing else — which is what lets the sign test attribute a verdict. Asking
+          what a skill or a memory is worth takes two suites, one with it on and one with it off.
+        </p>
+      </fieldset>
+
+      <fieldset :disabled="!tools.length || loading">
+        <legend>Tools</legend>
+        <label v-for="tool in tools" :key="tool.id" class="config">
+          <input v-model="selectedTools" type="checkbox" :value="tool.id" />
+          {{ tool.label }}
+        </label>
+        <p class="aside">
+          The two tasks that forbid tools still run with these enabled — what they measure is the
+          agent choosing not to reach for one.
+        </p>
       </fieldset>
 
       <fieldset :disabled="!skills.length || loading">
@@ -200,9 +260,22 @@ async function open(id: string) {
           {{ skill.label }}
         </label>
         <p class="aside">
-          Which skills a skills-on arm exposes. Arms without skills stay off either way, so the
-          paired comparison keeps its one difference. Unchecking every skill makes each pair
-          identical, and the statistics will say nothing separated them.
+          Selecting any skill turns on Hermes' skills toolset for every arm, which rewrites one key
+          in its config. Six of the tasks turn on a convention stated only in the fixture skill, so
+          with this off no arm can pass them.
+        </p>
+      </fieldset>
+
+      <fieldset :disabled="!memories.length || loading">
+        <legend>Memory</legend>
+        <label v-for="memory in memories" :key="memory.id" class="config">
+          <input v-model="selectedMemories" type="checkbox" :value="memory.id" />
+          {{ memory.label }}
+        </label>
+        <p class="aside">
+          Read-only: the agent is given these notes and has no tool to write one. Selecting none
+          pins Hermes' memory store empty for every run, which is what keeps an arm from inheriting
+          the host's own saved facts. Six of the tasks turn on a fact stated only here.
         </p>
       </fieldset>
 
@@ -212,7 +285,7 @@ async function open(id: string) {
       </label>
 
       <div class="actions">
-        <button type="submit" :disabled="loading || !selectedConfigs.length || !tasks.length">
+        <button type="submit" :disabled="loading || !selectedModels.length || !tasks.length">
           {{ loading ? 'Running…' : `Run ${planned} runs` }}
         </button>
         <button v-if="loading" type="button" @click="cancel">Cancel</button>
