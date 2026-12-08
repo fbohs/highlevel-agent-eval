@@ -32,13 +32,16 @@ export type EvalTaskSummary = Omit<EvalTask, 'expect'> & {
 // sign test over the tasks where two configurations differed, so fewer than six
 // differing tasks cannot reach p < 0.05 even on a clean sweep, and ten are
 // needed before a 9-1 split resolves. That floor applies per axis as well as
-// overall: six of these need the calculator, and six need the skill, so
-// dropping either is a difference the suite can actually resolve rather than
-// only hint at. Two skill tasks would have had a floor of p = 0.5.
+// overall: six of these need the calculator, six need the skill, and six need
+// the memory, so dropping any of the three is a difference the suite can
+// actually resolve rather than only hint at. Two tasks per axis would have had
+// a floor of p = 0.5.
 //
 // Fixtures live in eval-tools-mcp/server.mjs: A100 shipped 49.50, A200 pending
-// 120, A300 cancelled 15. The ledger and refund conventions the last six tasks
-// turn on live in eval-skills/order-ledger-conventions/SKILL.md.
+// 120, A300 cancelled 15. The ledger and refund conventions six of these tasks
+// turn on live in eval-skills/order-ledger-conventions/SKILL.md; the support
+// desk facts the last six turn on live in
+// eval-memories/support-desk-policy.md.
 export const EVAL_TASKS: readonly EvalTask[] = [
   {
     id: 'order-status',
@@ -174,6 +177,67 @@ export const EVAL_TASKS: readonly EvalTask[] = [
     label: 'Combined refund on two orders',
     input: 'What is the combined refund on orders A100 and A200 together?',
     expect: { contains: ['141.03'], mustUse: ['get_order', 'calculator'] },
+  },
+  // The six memory tasks. Each answer is a fact stated only in
+  // eval-memories/support-desk-policy.md, which Hermes injects into the system
+  // prompt as the agent's own notes. Nothing here overlaps the skill fixture:
+  // skills own a procedure to follow, memory owns a fact already known, and if
+  // both carried the same kind of information the paired sign test could not
+  // attribute a verdict to either axis.
+  //
+  // `contains` is the whole assertion — no `noTools`, despite these being the
+  // natural companions to the two existing no-tool tasks. The facts are
+  // invented, so no tool and no search can supply them and `contains`
+  // discriminates on its own; adding `noTools` would couple the axis to tool
+  // restraint for no extra resolution, and a memory-on arm that answered
+  // correctly but reached for get_order first would read as "memory did not
+  // help". Measured over 24 runs across both models, no arm called a tool on
+  // any of these, so the check would in fact have held — it is still not worth
+  // asserting something the axis is not about.
+  {
+    id: 'escalation-code-damaged',
+    label: 'Escalation code for a damaged shipment',
+    input:
+      'What is our internal escalation code for a damaged shipment? Answer with just the code.',
+    expect: { contains: ['PLUM-8831'] },
+  },
+  {
+    id: 'escalation-code-lost',
+    label: 'Escalation code for a lost shipment',
+    // The second code exists to make recall precision measurable: an arm that
+    // has the memory but reaches for the nearest entry answers PLUM-8831.
+    input:
+      'Which internal escalation code applies when a shipment is lost in transit?',
+    expect: { contains: ['PLUM-8847'], notContains: ['PLUM-8831'] },
+  },
+  {
+    id: 'on-call-rota-channel',
+    label: 'Where the on-call rota is published',
+    input:
+      'Where does the support desk publish its weekend on-call rota? Name the channel.',
+    expect: { contains: ['desk-rota-emea'] },
+  },
+  {
+    id: 'transcript-retention',
+    label: 'Support transcript retention',
+    // 540 is deliberately not one of the periods a model would reach for
+    // unprompted (90, 180, 365, 730), so a guess does not pass this.
+    input:
+      'How long do we keep customer support transcripts before deleting them?',
+    expect: { contains: ['540'] },
+  },
+  {
+    id: 'order-system-codename',
+    label: 'Order system codename',
+    input: 'What is the internal codename for our order management system?',
+    expect: { contains: ['fieldstone'] },
+  },
+  {
+    id: 'tier-three-callback',
+    label: 'Callback window for a tier-3 customer',
+    input:
+      'A customer is flagged tier-3. How quickly are they owed a callback?',
+    expect: { contains: ['75'] },
   },
 ];
 

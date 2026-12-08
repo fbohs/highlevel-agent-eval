@@ -3,19 +3,21 @@ import { ref } from 'vue'
 import RunView from '@/views/RunView.vue'
 import SuiteView from '@/views/SuiteView.vue'
 
-const tab = ref<'run' | 'suite'>('run')
+// The suite is the point of the app; a single run is the debugging view for
+// one cell of it.
+const tab = ref<'run' | 'suite'>('suite')
 </script>
 
 <template>
-  <main :class="tab">
+  <main>
     <h1>Agent Evaluation</h1>
 
     <nav>
-      <button type="button" :class="{ active: tab === 'run' }" @click="tab = 'run'">
-        Single run
-      </button>
       <button type="button" :class="{ active: tab === 'suite' }" @click="tab = 'suite'">
         Suite
+      </button>
+      <button type="button" :class="{ active: tab === 'run' }" @click="tab = 'run'">
+        Single run
       </button>
     </nav>
 
@@ -27,18 +29,13 @@ const tab = ref<'run' | 'suite'>('run')
 </template>
 
 <style scoped>
+/* One width for both tabs: switching tab must not resize the page under the
+   reader. */
 main {
+  max-width: 72rem;
   margin: 3rem auto;
   padding: 0 1rem;
   font-family: system-ui, sans-serif;
-}
-
-main.run {
-  max-width: 32rem;
-}
-
-main.suite {
-  max-width: 72rem;
 }
 
 h1 {

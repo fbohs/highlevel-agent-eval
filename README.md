@@ -13,6 +13,15 @@ the dataset, the scoring, the runner, the statistics and the UI around it.
 | --- | --- |
 | `backend/` | API that accepts a run request and returns a result. |
 | `frontend/` | Client that submits a run and renders the result. |
+| `DESIGN.md` | Architecture and the reasoning behind each key decision. |
+| `RESULTS.md` | One real experiment: memory off against memory on, 24 runs. |
+| `LIMITS.md` | What the system cannot do, cannot tell you, or gets wrong. |
+| `COSTS.md` | Measured cost per run and per suite, and the levers. |
+| `GOTCHAS.md` | Harness traps found while building this, symptom → cause → fix. |
+| `results/suites/` | The 24 suites every measured figure is derived from. |
+
+This file is the operator's manual: how to configure it and what each endpoint
+does. Start with `DESIGN.md` for why it is shaped this way.
 
 The two apps are independent, with their own `package.json` and lockfile, so
 either runs on its own. Each documents its own setup as it lands.
@@ -42,14 +51,14 @@ defaults; `.env` itself is gitignored.
 | `HERMES_PROVIDER` | Provider slug Hermes resolves credentials with. Must be sent, or the per-request model is silently ignored. |
 | `EVAL_TOOLS_STATE_DIR` | Absolute path the backend publishes the per-run tool selection to, and where the MCP server appends its call trajectory. |
 | `EVAL_SUITES_DIR` | Where finished suites are written, one JSON file each. Read by this app only, so a relative path is fine; created at boot if missing. |
-| `HERMES_CONFIG_PATH` | Hermes' own `config.yaml`, usually `~/.hermes/config.yaml`. The backend patches four keys in it before each run to enforce the run's skills setting. |
+| `HERMES_CONFIG_PATH` | Hermes' own `config.yaml`, usually `~/.hermes/config.yaml`. The backend patches up to four keys in it before each run to enforce the run's skills setting, and derives the memory store it pins from the same directory — neither path is relocatable, so there is no separate variable for the second. |
 
 Every one of these is read with `getOrThrow`, so a missing or empty value fails
 at startup rather than falling back to a default.
 
 ### The Hermes gateway
 
-Hermes runs the agent loop and executes its own tools, so four things in
+Hermes runs the agent loop and executes its own tools, so six things in
 `~/.hermes/config.yaml` are part of this project's configuration even though
 they live outside the repo. None of them fails loudly on its own.
 
@@ -67,6 +76,9 @@ tools:
 platform_toolsets:
   api_server:
     - eval_tools
+memory:
+  memory_enabled: true      # default; assumed on, not set by us
+  user_profile_enabled: true
 ```
 
 - **`mcp_servers.eval_tools`** is the only way to give Hermes `get_order` and
@@ -88,13 +100,24 @@ platform_toolsets:
   `latencyMs` the platform reports. Each call is independent, so it is safe.
 - **`platform_toolsets.api_server: [eval_tools]`** is what makes `noTools` mean
   anything. Without the row, this platform falls back to its `hermes-api-server`
-  preset and the agent quietly has terminal, file, browser, skills and memory
-  alongside our two tools — so a task that is supposed to prove the agent
-  reached for nothing is scored against an agent that had everything. An
+  preset and the agent quietly has terminal, file, browser, skills and the
+  memory tool alongside our two tools — so a task that is supposed to prove the
+  agent reached for nothing is scored against an agent that had everything. An
   explicit list is also taken literally: `_explicit_toolsets` in
   `tools/toolsets.py` enables the named keys only, with no composite expansion,
   which is why the skills axis below has to name `skills` rather than inherit
   it.
+- **`memory.memory_enabled` and `memory.user_profile_enabled`** both default to
+  `true`, and the row above does **not** cover them. It withholds the memory
+  *tool*; it does nothing about the memory *text*. api_server builds its agent
+  without `skip_memory`, so the store is always loaded and
+  `agent/system_prompt.py` folds `MEMORY.md` and `USER.md` into the prompt
+  gated on the store existing rather than on the toolset. Whatever the host has
+  saved would otherwise join every arm of every suite — measured at a flat
+  refusal turning into a confident answer for 70 extra prompt tokens. This
+  project does not change these keys: it pins both files before every run (see
+  the memory axis below), which works whichever way they are set. `GOTCHAS.md`
+  §18 has the full path and the measurement.
 
 MCP servers are discovered at startup, so `hermes gateway restart` is required
 after editing the `mcp_servers` block; it drains in-flight runs first. Nothing
@@ -105,7 +128,8 @@ the same second are picked up.
 
 ### The skills axis
 
-A configuration is a model, a tool selection **and** a skill selection. Hermes
+A configuration is a model, a tool selection, a skill selection and a memory
+selection; this section covers the third, the next covers the fourth. Hermes
 cannot be given a skill over MCP — MCP carries tools only, and skills are a
 separate built-in subsystem — and there is no per-request field for either. So
 skills are enforced the same way the tool selection is: the backend writes the
@@ -171,30 +195,99 @@ from an order record**. That is the whole requirement for the axis: if a
 skills-off run could reason its way to the answer, the comparison would measure
 nothing.
 
+### The memory axis
+
+A configuration is a model, a tool selection, a skill selection **and** a
+memory selection. This axis exists because investigating whether it could turned
+up a bug in what already shipped: the `platform_toolsets` row above does not
+keep memory out of a run, it only keeps the memory *tool* out. The text arrives
+by a path no toolset gates, so **every arm of every suite was already getting
+whatever the host had saved** — see `GOTCHAS.md` §18 for the mechanism and the
+two-run measurement.
+
+So the enforcement is a file write rather than a config patch. Before each run
+`publishMemory` (`src/agent/memory.ts`) pins both files Hermes injects:
+
+```
+~/.hermes/memories/MEMORY.md   the arm's fixture, §-delimited, or empty
+~/.hermes/memories/USER.md     always empty
+```
+
+Neither path is relocatable — `get_memory_dir()` is
+`get_hermes_home()/"memories"` with no config key, the same trap as
+`get_skills_dir()` — so these are the user's own files, and they are
+**overwritten with no backup.** Every run derives both from the request, so
+there is nothing worth preserving between runs; and the backup this originally
+had was worse than none, because `publishSkills` infers "already taken" from
+the backup existing, which is sound for a `config.yaml` that always pre-exists
+and wrong for a memory file that may not — it recorded the eval's own fixture
+as the user's memory. **If the host has memories of its own, copy them
+elsewhere before running this.** Stated as a limitation in
+[`LIMITS.md`](./LIMITS.md) §4 rather than mitigated.
+
+**The axis is read-only, and that is a deliberate consequence of leaving the
+`memory` toolset off.** Hermes' `memory` tool has `add`, `patch` and `remove`
+and no read action — reading *is* the prompt injection. Leaving the toolset off
+therefore gives an axis with no write path, so unlike skills it needs no
+refusal guard: there is no cross-run contamination to catch, and the background
+review that would otherwise save memories post-turn requires
+`"memory" in agent.valid_tool_names` and never fires.
+
+Three things that bite:
+
+- **Entries are joined by `"\n§\n"`.** Prose written without the delimiter
+  parses as one oversized entry, and the store then refuses every later write
+  to that file with no visible cause.
+- **The load-time threat scan can void a fixture in silence.**
+  `load_from_disk` runs `scan_for_threats(scope="strict")` and on a hit
+  substitutes `[BLOCKED: …]` **in the prompt snapshot only** — file unchanged,
+  no error, run proceeds with no memory. Fixtures are flat declaratives for
+  this reason, and a test asserts it.
+- **The snapshot is frozen at load**, so the write must land before the run
+  starts. It shares `runExclusive`'s single-writer ordering with
+  `publishSelection` and `publishSkills` for that reason.
+
+`backend/eval-memories/support-desk-policy.md` is the fixture: six support-desk
+facts — escalation codes, a retention period, an internal codename — that
+cannot be derived from an order record **and do not overlap the skill
+fixture**. Skills own a procedure to follow; memory owns a fact already known.
+If both carried the same kind of information the paired sign test could not
+attribute a verdict to either axis.
+
+Unlike skills, the per-memory selection is genuinely per-id: the fixtures are
+concatenated by the backend rather than indexed wholesale by Hermes, so a
+narrower selection needs no `platform_disabled` equivalent to make it real.
+
 ### API
 
-`GET /api/v1/agent/models`, `GET /api/v1/agent/tools` and
-`GET /api/v1/agent/skills` serve the three catalogues as
-`{ "data": [{ "id": ..., "label": ... }] }`. The frontend populates its pickers
-from them rather than hardcoding any of the lists.
+`GET /api/v1/agent/models`, `GET /api/v1/agent/tools`,
+`GET /api/v1/agent/skills` and `GET /api/v1/agent/memories` serve the four
+catalogues as `{ "data": [{ "id": ..., "label": ... }] }`. The frontend
+populates its pickers from them rather than hardcoding any of the lists.
 
 `POST /api/v1/agent/run`
 
-Request — `input` is required and non-empty, `model`, `tools` and `skills` are
-optional and must come from the catalogues. The model catalogue is ordered
-cheapest first and omitting `model` runs Haiku 4.5, so an unspecified run is
-the cheap one. Omitting `tools` enables every tool; `[]` enables none, which is
-what a no-tool task needs. `skills` is the inverse — omitting it enables
-**none**, because turning the skills toolset on changes the system prompt
-Hermes injects and a run that did not ask for that should behave as it did
-before the axis existed:
+Request — `input` is required and non-empty, `model`, `tools`, `skills` and
+`memories` are optional and must come from the catalogues. The model catalogue
+is ordered cheapest first and omitting `model` runs Haiku 4.5, so an
+unspecified run is the cheap one. Omitting `tools` enables every tool; `[]`
+enables none, which is what a no-tool task needs.
+
+`skills` is the inverse — omitting it enables **none**, because turning the
+skills toolset on changes the system prompt Hermes injects and a run that did
+not ask for that should behave as it did before the axis existed. `memories`
+defaults to none for a blunter reason: a run that does not ask for memory is
+*pinned* to none, rather than left to inherit whatever is in the host's store.
+Each selection names catalogue ids, so no request can write arbitrary text into
+Hermes' memory:
 
 ```json
 {
   "input": "What's the total of order A100?",
   "model": "claude-opus-5",
   "tools": ["get_order", "calculator"],
-  "skills": ["order-ledger-conventions"]
+  "skills": ["order-ledger-conventions"],
+  "memories": []
 }
 ```
 
@@ -207,6 +300,7 @@ before the axis existed:
     "model": "claude-opus-5",
     "toolsSelected": ["get_order", "calculator"],
     "skillsSelected": ["order-ledger-conventions"],
+    "memoriesSelected": [],
     "toolsCalled": ["get_order"],
     "toolEvents": [{ "tool": "get_order", "builtIn": false, "durationMs": 12, "isError": false }],
     "evalToolCalls": [
@@ -216,7 +310,8 @@ before the axis existed:
         "result": "{\"status\":\"shipped\",\"total\":49.5}",
         "isError": false,
         "denied": false,
-        "durationMs": 1
+        "durationMs": 1,
+        "at": "2026-12-06T00:20:17.214Z"
       }
     ],
     "runId": "d290f1ee-6c54-4b01-90e6-d701748f0851",
@@ -227,6 +322,11 @@ before the axis existed:
   }
 }
 ```
+
+Every field above is the backend's except `evalToolCalls[].at`, which the MCP
+server stamps when the call completed and the backend passes through unread —
+`readToolCalls` spreads each trajectory entry, so a field the server adds
+reaches the client without the `ToolCall` interface declaring it.
 
 `400` — unknown fields are rejected, not ignored:
 
@@ -252,7 +352,7 @@ The same request and the same result, delivered as it happens. Frames are
 
 | `type` | Carries |
 | --- | --- |
-| `run.started` | `runId`, `model`, `toolsSelected`, `skillsSelected` — sent before the upstream call, so a slow run is visible immediately. |
+| `run.started` | `runId`, `model`, `toolsSelected`, `skillsSelected`, `memoriesSelected` — sent before the upstream call, so a slow run is visible immediately. |
 | `output.delta` | `text`, a fragment of the answer. Concatenated, the deltas equal the final `output`. |
 | `tool.started` | `tool`, `builtIn`. |
 | `tool.completed` | `tool`, `builtIn`, `durationMs`, `isError`. |
@@ -274,14 +374,32 @@ curl -N -X POST http://127.0.0.1:3000/api/v1/agent/run/stream \
 Use `127.0.0.1`, not `localhost` — `HOST` binds IPv4 loopback only, and
 `localhost` often resolves to `::1` first.
 
+Both routes record the run they drove, so an answer survives a page refresh.
+`GET /api/v1/agent/runs` lists what has been recorded, newest first, as an
+index of id, time, prompt preview, model, status, latency and usage;
+`GET /api/v1/agent/runs/:id` returns the whole thing — the request as asked,
+the full result with its trace and tool payloads, or the error it failed with.
+Each is one JSON file under `EVAL_RUNS_DIR`.
+
+Two things are deliberately not recorded. A run the caller abandoned is
+dropped, because a cancelled run is not evidence about anything. And a run
+driven by a suite never lands here: the suite stores it, and writing it twice
+would make two sources of truth out of one run. Failures *are* recorded — a
+refused bridge run and a gateway timeout are exactly the outcomes worth being
+able to look at again.
+
+```bash
+curl http://127.0.0.1:3000/api/v1/agent/runs
+```
+
 ### The evaluation
 
 A **task** is a prompt plus the assertions that decide whether a run of it
-passed. A **configuration** is a named model, tool selection and skill
-selection. A **suite** runs every selected configuration against every task,
-`repeats` times each, and scores each run.
+passed. A **configuration** is a named model, tool selection, skill selection
+and memory selection. A **suite** runs every selected configuration against
+every task, `repeats` times each, and scores each run.
 
-`src/eval/tasks.ts` holds the eighteen tasks. Every assertion is deterministic — a
+`src/eval/tasks.ts` holds the twenty-four tasks. Every assertion is deterministic — a
 substring of the answer, or a tool name in the trace. There is no model grading
 a model: a judge would add its own variance and its own calibration problem on
 top of a sample size that is already small.
@@ -297,17 +415,29 @@ All assertions are ANDed and the outcome is binary. Partial credit would need
 weights nobody can justify, and a binary outcome is what makes the comparison
 below honest.
 
-`src/eval/configs.ts` holds the five configurations: Opus 5 and Haiku 4.5 with
-both tools, each paired with an otherwise identical arm that has the skill, and
-Opus 5 without the calculator. Every id is checked against the model, tool and
-skill catalogues at import, so a typo fails at boot rather than one request
-into a suite.
+`src/eval/configs.ts` builds the arms from the request rather than holding a
+catalogue of them: one arm per model named, every arm sharing the same tools,
+skills and memory. A head-to-head therefore differs in the model and nothing
+else, which is what the paired sign test below needs to attribute a verdict.
+Every id is checked against the model, tool, skill and memory catalogues before
+anything runs.
 
-The skills arms sit next to the arms they are paired against — same model, same
-tools, skills the only difference — which is what the paired sign test below
-needs to attribute a verdict to skills rather than to something else. A suite
-can narrow which skills a skills-on arm exposes; an arm with no skills stays
-off either way, so the pairing cannot be accidentally collapsed from the UI.
+The consequence is deliberate and worth stating plainly: **a suite compares
+models, not axes.** Asking what the skill or the memory is worth means two
+suites over the same models, one with the axis on and one with it off, compared
+by hand — the sign test cannot see across suites. The six skill tasks and six
+memory tasks still earn their place: with the axis off, no arm can pass them,
+so the comparison is being run on tasks the models genuinely cannot bluff.
+**Do not turn skills and memory on together when the question is about an
+axis**: both answer "did extra context help", so comparing such a suite against
+one with both off attributes a difference to neither. Nothing enforces this.
+`buildEvalConfigs` passes whatever was requested to every arm, and the UI
+offers the two fieldsets independently, because the constraint belongs to the
+comparison being drawn rather than to the run — a suite with both on is a
+perfectly valid model-vs-model head-to-head, and is the right thing to run when
+the models are the question. A suite can also narrow which skills or memories
+the arms get, but **every arm gets the same selection**: the only thing that
+varies within a suite is the model.
 
 ### Is one configuration better?
 
@@ -331,10 +461,20 @@ differing tasks. Below six differing tasks that floor is above 0.05, so no
 outcome is resolvable however lopsided it looks; the note says so instead of
 crowning a winner. **Repeats steady a single task's outcome; only more tasks
 sharpen the comparison.** That floor applies per axis too, which is why six of
-the eighteen tasks require the calculator and six turn on the fixture skill —
-with only four of either, dropping that tool or that skill would have been an
-unresolvable difference by construction. Two skill tasks, which is what the
-axis needed on the face of it, would have had a floor of p = 0.5.
+the twenty-four tasks require the calculator, six turn on the fixture skill and
+six turn on the fixture memory — with only four of any of them, dropping that
+tool, skill or memory would have been an unresolvable difference by
+construction. Two tasks per axis, which is what each needed on the face of it,
+would have had a floor of p = 0.5.
+
+The six memory tasks assert on the answer alone — no `noTools`, even though
+they are the natural companions to the two existing no-tool tasks. The
+questions are order-adjacent enough that a tooled arm may reach for
+`get_order`, and failing a memory-on arm for that would read as "memory did not
+help" when the fact was recalled correctly. The facts are invented, so no tool
+and no search can supply them; `contains` discriminates on its own. Measured
+against the live harness: **6/6 for the memory-on arm and 0/6 for the
+memory-off arm, on both Haiku 4.5 and Opus 5.**
 
 **Repeats are not the lever.** The default is one. Each task is won by
 whichever arm passed it more often, so repeats only steady a single task's
@@ -342,15 +482,27 @@ outcome against a lucky sample; they cannot move the `2^(1-m)` floor, which is
 set by how many *tasks* separated the two arms. Raising repeats multiplies what
 a suite costs in tokens and buys no resolution.
 
-Measured, one repeat, against the real harness:
+Measured, one repeat, against the real harness. Each row names the stored suite
+it came from, committed under [`results/suites/`](./results/suites):
 
-| Comparison | Result |
-| --- | --- |
-| Opus 5 both tools vs Opus 5 lookup only | 12/12 against 6/12, six tasks apart in one direction, p = 0.031 — **a verdict** |
-| Opus 5 both tools vs Haiku 4.5 both tools | 12/12 each, nothing separated them — **no verdict**, and the note says there is nothing to test |
+| Comparison | Tasks | Result | Suite |
+| --- | --- | --- | --- |
+| Haiku 4.5 vs Opus 5, skill and memory on | 24 | 15/24 each, and they agreed on **every** task — 0 differing, so there is nothing for the sign test to test — **no verdict** | `531fde65` |
+| Opus 5 both tools vs Opus 5 lookup only | 12 | 12/12 against 6/12, six tasks apart in one direction, p = 0.031 — **a verdict** | `4796590b` |
+| Opus 5 both tools vs Haiku 4.5 both tools | 10 | 10/10 each, nothing separated them — **no verdict** | `aec2872a` |
 
-The second line is the more useful one: these tasks do not discriminate between
-those two models. Harder tasks would be the lever, not more repeats.
+The first row is the only one reproducible as a single suite today, and is the
+most useful: these tasks do not discriminate between those two models at all.
+Harder tasks would be the lever, not more repeats.
+
+The other two ran under the **earlier arm shape**, which could put two arms on
+the same model with different tools. `buildEvalConfigs` now derives one arm per
+model named and deduplicates, so two Opus arms collapse into one: asking the
+second row's question today means two suites compared by hand, which loses the
+p-value, since the sign test cannot pair across suites. `COSTS.md` notes the
+same limitation about the axis row in its cost table. Both are kept because the
+second row is the clearest measured example of what a verdict looks like — not
+as a recipe.
 
 Latency and completion tokens are reported as medians and explicitly marked
 descriptive. They are not tested, and prompt tokens are not compared across
@@ -365,31 +517,38 @@ harness misbehaved.
 
 ### Suite API
 
-`GET /api/v1/eval/tasks` and `GET /api/v1/eval/configs` serve the two
-catalogues, tasks with their assertions so the UI can name the check that
-failed.
+`GET /api/v1/eval/tasks` serves the task catalogue with each task's assertions,
+so the UI can name the check that failed. There is no configuration catalogue:
+the arms are built per request from `GET /api/v1/agent/models`, `/tools`,
+`/skills` and `/memories`, and a stored suite carries the arms it ran in its
+`configs` field.
 
 `POST /api/v1/eval/suites/stream`
 
 Streaming only: runs go upstream one at a time, so a suite takes minutes and has
-to be watchable while it builds. All four fields are optional — every
-configuration, every task, every skill, one repeat:
+to be watchable while it builds. Every field is optional:
 
 ```json
 {
-  "configs": ["haiku-both-tools", "haiku-both-tools-skills"],
+  "models": ["claude-haiku-4-5", "claude-opus-5"],
+  "tools": ["get_order", "calculator"],
   "skills": ["order-ledger-conventions"],
+  "memories": ["support-desk-policy"],
   "repeats": 1
 }
 ```
 
-`repeats` defaults to **1**, and raising it is almost always the wrong move —
-see the power note above. `10` is the cap, which on every arm and every task
-would be 900 sequential runs.
+The omission rules are `POST /agent/run`'s, for the same reasons: omitting
+`models`, `tasks` or `tools` means all of them, omitting `skills` or `memories`
+means **none**. The asymmetry is not an oversight — turning the skills toolset
+on rewrites a key in the host's Hermes config, and memory has to be pinned
+rather than left alone or the run inherits whatever the host saved. `[]` is
+meaningful for `tools`, `skills` and `memories` and rejected for `models` and
+`tasks`, where it has no reading.
 
-`skills` narrows what a skills-on arm exposes rather than switching arms on.
-Unlike `configs` and `tasks`, `[]` is meaningful: it runs every arm with no
-skill at all, which is the quickest way to see what the skill was worth.
+`repeats` defaults to **1**, and raising it is almost always the wrong move —
+see the power note above. `10` is the cap, which on every model and every task
+would be 720 sequential runs.
 
 | `type` | Carries |
 | --- | --- |
@@ -406,7 +565,7 @@ after every run — an abandoned suite keeps everything it finished.
 ```bash
 curl -N -X POST http://127.0.0.1:3000/api/v1/eval/suites/stream \
   -H 'Content-Type: application/json' \
-  -d '{"configs":["opus-both-tools"],"tasks":["two-order-sum"],"repeats":1}'
+  -d '{"models":["claude-opus-5"],"tasks":["two-order-sum"],"repeats":1}'
 ```
 
 ### Checks
@@ -432,25 +591,36 @@ dev server proxies.
 
 **Single run** submits one input and watches the answer arrive: the output
 renders token by token, each tool call appears while it runs and gains its
-duration when it finishes, and Cancel aborts the run. Tools and skills are
-checkboxes over the backend's catalogues; skills start unchecked, tools
-checked, matching what omitting each means on the API.
+duration when it finishes, and Cancel aborts the run. Tools, skills and memory
+are checkboxes over the backend's catalogues; skills and memory start
+unchecked, tools checked, matching what omitting each means on the API. The
+memory fieldset says why selecting none is not the same as leaving the store
+alone.
 
-**Suite** picks configurations, which skills a skills-on arm exposes, and a
-repeat count, then fills a task × config
+Every run started here is recorded, so **Earlier run** reopens one: the output,
+the trace with each tool call's arguments and result, and the form restored to
+what the run was asked — so running again repeats it rather than making you
+reconstruct the selection from the trace. Suite runs are not offered here; a
+suite keeps its own under the other tab.
+
+**Suite** picks the models to compare and the tools, skills and memory every
+arm shares, and a repeat count, then fills a task × config
 matrix as each run is scored — one cell per repeat, green pass, red fail, amber
 unscorable. Below it, pass rates with their intervals and the head-to-head
 verdict. Selecting any cell opens that run: the checks it applied, what each one
 expected and what it actually observed, then the trace with every tool call's
-arguments, result and denial, the answer, the skills the run was offered, and
-the Hermes run id. Each arm's three axes are spelled out beside its checkbox,
-and the pass-rate table carries a skills column — with paired arms differing in
-one axis, a label alone does not say which. What the table reports is read back
-off the runs rather than off the catalogue, so a suite that narrowed an arm's
-skills is captioned with what actually ran.
+arguments, result and denial, the answer, the skills the run was offered, the
+memory it was given, and the Hermes run id. The suite form mirrors the
+single-run form — tools, skills and memory, with the same defaults — and adds a
+multi-select for the models, which are the arms. Because every arm shares the
+rest, the pass-rate table states that shared context once above it rather than
+repeating it per row, read off the suite that ran rather than off the form,
+which may have changed since.
 
-Both tabs stay mounted. A suite takes minutes, and switching tabs must not abort
-one that is still running.
+The suite is the tab that opens, with the single run as the debugging view for
+one cell of it. Both stay mounted and the page keeps one width across them: a
+suite takes minutes, and switching tabs must neither abort one that is still
+running nor resize the page under the reader.
 
 Reach the dev server at `http://localhost:5173`. Vite binds IPv6 loopback, so
 `127.0.0.1` will not connect; the backend is the inverse, pinned to IPv4 by

@@ -20,7 +20,25 @@ const SCORED: ScoredSuite = {
     id: SUITE_ID,
     createdAt: '2026-01-01T00:00:00.000Z',
     completedAt: '2026-01-01T00:08:00.000Z',
-    configIds: ['opus-both-tools', 'haiku-both-tools'],
+    configs: [
+      {
+        id: 'claude-opus-5',
+        label: 'Claude Opus 5',
+        model: 'claude-opus-5',
+        tools: ['get_order'],
+        skills: [],
+        memories: [],
+      },
+      {
+        id: 'claude-haiku-4-5',
+        label: 'Claude Haiku 4.5',
+        model: 'claude-haiku-4-5',
+        tools: ['get_order'],
+        skills: [],
+        memories: [],
+      },
+    ],
+    configIds: ['claude-opus-5', 'claude-haiku-4-5'],
     taskIds: ['order-status'],
     repeats: 1,
     total: 2,
@@ -78,7 +96,7 @@ describe('EvalController (e2e)', () => {
       .get(`${ENDPOINT}/tasks`)
       .expect(200);
 
-    expect(response.body.data).toHaveLength(18);
+    expect(response.body.data).toHaveLength(24);
     expect(response.body.data).toContainEqual({
       id: 'order-status',
       label: 'Look up a status',
@@ -93,26 +111,16 @@ describe('EvalController (e2e)', () => {
       input: 'What is the ledger reference for order A100?',
       expect: { contains: ['HL-S-100-4950'], mustUse: ['get_order'] },
     });
-  });
-
-  it('serves the configuration catalogue', async () => {
-    const response = await request(app.getHttpServer())
-      .get(`${ENDPOINT}/configs`)
-      .expect(200);
-
+    // The memory tasks turn on a fact stated only in the fixture memory, and
+    // assert on the answer alone: these questions are order-adjacent enough
+    // that a tooled arm may reach for get_order, and failing a memory-on arm
+    // for that would read as the memory not having helped.
     expect(response.body.data).toContainEqual({
-      id: 'opus-lookup-only',
-      label: 'Opus 5 · lookup only',
-      model: 'claude-opus-5',
-      tools: ['get_order'],
-      skills: [],
-    });
-    expect(response.body.data).toContainEqual({
-      id: 'haiku-both-tools-skills',
-      label: 'Haiku 4.5 · both tools · skills',
-      model: 'claude-haiku-4-5',
-      tools: ['get_order', 'calculator'],
-      skills: ['order-ledger-conventions'],
+      id: 'escalation-code-damaged',
+      label: 'Escalation code for a damaged shipment',
+      input:
+        'What is our internal escalation code for a damaged shipment? Answer with just the code.',
+      expect: { contains: ['PLUM-8831'] },
     });
   });
 
@@ -130,7 +138,7 @@ describe('EvalController (e2e)', () => {
 
     const response = await request(app.getHttpServer())
       .post(`${ENDPOINT}/suites/stream`)
-      .send({ configs: ['opus-both-tools'], tasks: ['order-status'] })
+      .send({ models: ['claude-opus-5'], tasks: ['order-status'] })
       .expect(200)
       .expect('content-type', 'text/event-stream');
 
@@ -143,11 +151,11 @@ describe('EvalController (e2e)', () => {
   it('forwards the validated request', async () => {
     await request(app.getHttpServer())
       .post(`${ENDPOINT}/suites/stream`)
-      .send({ configs: ['opus-both-tools'], repeats: 5 })
+      .send({ models: ['claude-opus-5'], tools: ['get_order'], repeats: 5 })
       .expect(200);
 
     expect(runSuite).toHaveBeenCalledWith(
-      { configs: ['opus-both-tools'], repeats: 5 },
+      { models: ['claude-opus-5'], tools: ['get_order'], repeats: 5 },
       expect.objectContaining({}),
     );
   });
@@ -169,7 +177,7 @@ describe('EvalController (e2e)', () => {
   it('rejects an invalid request before opening the stream', async () => {
     const response = await request(app.getHttpServer())
       .post(`${ENDPOINT}/suites/stream`)
-      .send({ configs: ['gpt-5-yolo'] })
+      .send({ models: ['gpt-5-yolo'] })
       .expect(400);
 
     expect(response.headers['content-type']).toContain('application/json');
@@ -182,10 +190,36 @@ describe('EvalController (e2e)', () => {
       .send({ tasks: ['no-such-task'] })
       .expect(400));
 
-  it('rejects an empty selection, which has no meaning here', () =>
+  it('rejects an empty model selection, which has no meaning here', () =>
     request(app.getHttpServer())
       .post(`${ENDPOINT}/suites/stream`)
-      .send({ configs: [] })
+      .send({ models: [] })
+      .expect(400));
+
+  // Unlike `models` and `tasks`, an empty list here means "every arm with no
+  // memory at all", which is the quickest way to see what the memory was worth.
+  it('accepts an empty memory selection', async () => {
+    await request(app.getHttpServer())
+      .post(`${ENDPOINT}/suites/stream`)
+      .send({ tasks: ['escalation-code-damaged'], memories: [] })
+      .expect(200);
+
+    expect(runSuite).toHaveBeenCalledWith(
+      { tasks: ['escalation-code-damaged'], memories: [] },
+      expect.objectContaining({}),
+    );
+  });
+
+  it('rejects a tool outside the catalogue', () =>
+    request(app.getHttpServer())
+      .post(`${ENDPOINT}/suites/stream`)
+      .send({ tools: ['rm'] })
+      .expect(400));
+
+  it('rejects a memory outside the catalogue', () =>
+    request(app.getHttpServer())
+      .post(`${ENDPOINT}/suites/stream`)
+      .send({ memories: ['the-launch-codes'] })
       .expect(400));
 
   it('rejects a repeat count that would run for hours', () =>

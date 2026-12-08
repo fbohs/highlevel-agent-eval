@@ -1,5 +1,6 @@
 import type { ConfigService } from '@nestjs/config';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -81,12 +82,28 @@ function setup() {
     run,
     stateDir,
     configPath,
+    // Where Hermes keeps MEMORY.md and USER.md: get_memory_dir() is
+    // HERMES_HOME/memories with no config key, so it is derived, not set.
+    memoryDir: join(hermesHome, 'memories'),
     service: new AgentService(client, config),
   };
 }
 
 function hermesConfig(configPath: string) {
   return readFileSync(configPath, 'utf8');
+}
+
+// A host that has used Hermes normally, which is the state the pinning exists
+// for. Entries are §-delimited, as MemoryStore writes them.
+function seedMemory(memoryDir: string, memory: string, user: string) {
+  mkdirSync(memoryDir, { recursive: true });
+  writeFileSync(join(memoryDir, 'MEMORY.md'), memory);
+  writeFileSync(join(memoryDir, 'USER.md'), user);
+}
+
+function memoryFile(memoryDir: string, name: string): string | null {
+  const path = join(memoryDir, name);
+  return existsSync(path) ? readFileSync(path, 'utf8') : null;
 }
 
 function requestAt(run: ReturnType<typeof vi.fn>, index: number) {
@@ -485,6 +502,7 @@ describe('AgentService', () => {
       model: DEFAULT_MODEL,
       toolsSelected: ALL_TOOLS,
       skillsSelected: [],
+      memoriesSelected: [],
     });
     expect(seen.slice(1)).toEqual([
       { type: 'output.delta', text: 'One' },
@@ -694,6 +712,116 @@ describe('AgentService', () => {
 
     await expect(
       service.run({ input: 'hello', skills: ['make-me-a-sandwich'] }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("empties the host's memory for a run that did not ask for any", async () => {
+    const { run, service, memoryDir } = setup();
+    seedMemory(
+      memoryDir,
+      'The escalation code for damaged shipments is PLUM-8831.',
+      'The user prefers terse answers.',
+    );
+    run.mockResolvedValue(hermesRun());
+
+    const result = await service.run({ input: 'hello' });
+
+    // This is the correctness fix, not a convenience. Naming only eval_tools in
+    // platform_toolsets withholds the memory *tool*; it does not stop Hermes
+    // injecting the *text*. api_server builds its agent without skip_memory, so
+    // the store is always loaded and system_prompt.py gates the block on the
+    // store existing rather than on the toolset. Unpinned, a host's own
+    // memories would join every arm of every suite.
+    expect(result.memoriesSelected).toEqual([]);
+    expect(memoryFile(memoryDir, 'MEMORY.md')).toBe('');
+    // USER.md is a second store with its own prompt block, so emptying only
+    // MEMORY.md would leave half the contamination in place.
+    expect(memoryFile(memoryDir, 'USER.md')).toBe('');
+  });
+
+  it('pins the selected fixture into the harness memory store', async () => {
+    const { run, service, memoryDir } = setup();
+    run.mockResolvedValue(hermesRun());
+
+    const result = await service.run({
+      input: 'escalation code for a damaged shipment?',
+      memories: ['support-desk-policy'],
+    });
+
+    expect(result.memoriesSelected).toEqual(['support-desk-policy']);
+    const pinned = memoryFile(memoryDir, 'MEMORY.md') ?? '';
+    expect(pinned).toContain('PLUM-8831');
+    // Entries have to be §-delimited or the store parses the lot as one
+    // oversized entry, which then blocks every later write with no visible
+    // cause (memory_tool_store.py, #10877).
+    expect(pinned).toContain('\n§\n');
+    expect(pinned.length).toBeLessThan(2_200);
+  });
+
+  it('adds no prompt text for a memory run, so only the memory differs', async () => {
+    const { run, service } = setup();
+    run.mockResolvedValue(hermesRun());
+
+    await service.run({ input: 'x' });
+    await service.run({ input: 'x', memories: ['support-desk-policy'] });
+
+    // Unlike skills, which needed a line telling the model to go and look,
+    // Hermes injects the memory block itself. Identical instructions keep the
+    // paired comparison about the memory and nothing else.
+    expect(requestAt(run, 1).instructions).toBe(requestAt(run, 0).instructions);
+  });
+
+  it("overwrites the host's memory with no backup, by design", async () => {
+    const { run, service, memoryDir } = setup();
+    seedMemory(memoryDir, 'A host fact.', 'A host preference.');
+    run.mockResolvedValue(hermesRun());
+
+    await service.run({ input: 'x', memories: ['support-desk-policy'] });
+    await service.run({ input: 'x' });
+
+    // Every run derives these two files from the request, so there is nothing
+    // worth preserving between runs. The cost is real and stated in LIMITS.md
+    // §4: a store the user filled themselves is gone. An earlier version did
+    // take a backup and got it wrong — it recorded its own fixture as the
+    // user's memory, because a memory file may not pre-exist the way
+    // config.yaml does, so a backup's existence cannot mean "already taken".
+    expect(memoryFile(memoryDir, 'MEMORY.md')).toBe('');
+    expect(memoryFile(memoryDir, 'MEMORY.md.eval-backup')).toBeNull();
+    expect(memoryFile(memoryDir, 'USER.md.eval-backup')).toBeNull();
+  });
+
+  it('creates nothing in a memory store that is already empty', async () => {
+    const { run, service, memoryDir } = setup();
+    run.mockResolvedValue(hermesRun());
+
+    await service.run({ input: 'x' });
+
+    // Pinning an absent file to empty is a no-op: an empty MEMORY.md injects
+    // nothing either way, and writing one would only leave litter in the
+    // user's home.
+    expect(memoryFile(memoryDir, 'MEMORY.md')).toBeNull();
+    expect(memoryFile(memoryDir, 'USER.md')).toBeNull();
+  });
+
+  it('leaves the memory store untouched when the arm needs no change', async () => {
+    const { run, service, memoryDir } = setup();
+    run.mockResolvedValue(hermesRun());
+
+    await service.run({ input: 'x', memories: ['support-desk-policy'] });
+    const first = statSync(join(memoryDir, 'MEMORY.md')).mtimeMs;
+    await service.run({ input: 'x', memories: ['support-desk-policy'] });
+
+    // A suite is dozens of runs on one arm, and Hermes reads this file from
+    // another process; rewriting an identical one is only a chance for it to
+    // read a torn one.
+    expect(statSync(join(memoryDir, 'MEMORY.md')).mtimeMs).toBe(first);
+  });
+
+  it('rejects a memory outside the catalogue', async () => {
+    const { service } = setup();
+
+    await expect(
+      service.run({ input: 'hello', memories: ['the-launch-codes'] }),
     ).rejects.toMatchObject({ status: 400 });
   });
 });

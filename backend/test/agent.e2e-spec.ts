@@ -4,11 +4,20 @@ import {
   ValidationPipe,
 } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import type { ConfigService } from '@nestjs/config';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import request from 'supertest';
 import { App } from 'supertest/types.js';
 import { AppModule } from '../src/app.module.js';
-import { AgentRunResult, AgentService } from '../src/agent/agent.service.js';
+import {
+  AgentRunResult,
+  AgentService,
+  RunAbortedError,
+} from '../src/agent/agent.service.js';
 import { HERMES_CLIENT } from '../src/agent/hermes.provider.js';
+import { RunStore } from '../src/agent/run.store.js';
 import { SuiteStore } from '../src/eval/suite.store.js';
 
 const ENDPOINT = '/api/v1/agent/run';
@@ -18,6 +27,7 @@ const RESULT: AgentRunResult = {
   model: 'claude-opus-5',
   toolsSelected: ['get_order', 'calculator'],
   skillsSelected: [],
+  memoriesSelected: [],
   toolsCalled: ['get_order', 'calculator'],
   toolEvents: [
     { tool: 'get_order', builtIn: false, durationMs: 5, isError: false },
@@ -49,9 +59,15 @@ const frames = (body: string): unknown[] =>
 describe('AgentController (e2e)', () => {
   let app: INestApplication<App>;
   let run: ReturnType<typeof vi.fn>;
+  let runStore: RunStore;
 
   beforeEach(async () => {
     run = vi.fn().mockResolvedValue(RESULT);
+    // A real store on a temporary directory rather than a stub: what the route
+    // records has to survive a round trip through the file it writes.
+    runStore = new RunStore({
+      getOrThrow: () => mkdtempSync(join(tmpdir(), 'eval-runs-e2e-')),
+    } as unknown as ConfigService);
 
     // The overrides keep the suite off the network, off the filesystem and
     // independent of any key or of a gitignored .env.
@@ -62,6 +78,8 @@ describe('AgentController (e2e)', () => {
       .useValue({})
       .overrideProvider(AgentService)
       .useValue({ run })
+      .overrideProvider(RunStore)
+      .useValue(runStore)
       .overrideProvider(SuiteStore)
       .useValue({})
       .compile();
@@ -149,6 +167,43 @@ describe('AgentController (e2e)', () => {
       .send({ input: 'hello', skills: ['make-me-a-sandwich'] })
       .expect(400));
 
+  it('serves the memory catalogue', async () => {
+    const response = await request(app.getHttpServer())
+      .get('/api/v1/agent/memories')
+      .expect(200);
+
+    expect(response.body.data).toEqual([
+      { id: 'support-desk-policy', label: 'Support desk policy' },
+    ]);
+  });
+
+  it('forwards a memory selection', async () => {
+    await request(app.getHttpServer())
+      .post(ENDPOINT)
+      .send({
+        input: 'escalation code for a damaged shipment?',
+        memories: ['support-desk-policy'],
+      })
+      .expect(200);
+
+    expect(run).toHaveBeenCalledWith({
+      input: 'escalation code for a damaged shipment?',
+      memories: ['support-desk-policy'],
+    });
+  });
+
+  it('accepts an empty memory selection', () =>
+    request(app.getHttpServer())
+      .post(ENDPOINT)
+      .send({ input: 'hello', memories: [] })
+      .expect(200));
+
+  it('rejects a memory outside the catalogue', () =>
+    request(app.getHttpServer())
+      .post(ENDPOINT)
+      .send({ input: 'hello', memories: ['the-launch-codes'] })
+      .expect(400));
+
   it('forwards a narrowed tool selection', async () => {
     await request(app.getHttpServer())
       .post(ENDPOINT)
@@ -191,7 +246,10 @@ describe('AgentController (e2e)', () => {
       .send({ input: 'x'.repeat(8_001) })
       .expect(400));
 
-  it('rejects config fields the backend owns', () =>
+  // Each axis is a flat array of catalogue ids. A nested envelope is not an
+  // alternative spelling of one, and silently ignoring it would run an arm the
+  // caller did not ask for.
+  it('rejects a nested config envelope', () =>
     request(app.getHttpServer())
       .post(ENDPOINT)
       .send({ input: 'hello', config: { skills: ['search'], memory: true } })
@@ -264,4 +322,115 @@ describe('AgentController (e2e)', () => {
       .post(ENDPOINT)
       .send({ input: 'hello', unexpected: true })
       .expect(400));
+
+  describe('recording runs', () => {
+    const RUNS = '/api/v1/agent/runs';
+
+    it('records a completed run under the agent’s own run id', async () => {
+      await request(app.getHttpServer())
+        .post(ENDPOINT)
+        .send({ input: 'status of A100?', tools: ['get_order'] })
+        .expect(200);
+
+      const response = await request(app.getHttpServer())
+        .get(`${RUNS}/${RESULT.runId}`)
+        .expect(200);
+
+      expect(response.body.data).toEqual({
+        id: RESULT.runId,
+        createdAt: RESULT.createdAt,
+        request: { input: 'status of A100?', tools: ['get_order'] },
+        result: RESULT,
+        error: null,
+      });
+    });
+
+    it('records a run driven through the stream route', async () => {
+      await request(app.getHttpServer())
+        .post(`${ENDPOINT}/stream`)
+        .send({ input: 'status of A100?' })
+        .expect(200);
+
+      const response = await request(app.getHttpServer())
+        .get(`${RUNS}/${RESULT.runId}`)
+        .expect(200);
+
+      expect(response.body.data.result).toEqual(RESULT);
+    });
+
+    it('records a failed run with the status it reported', async () => {
+      run.mockRejectedValue(new GatewayTimeoutException('nope'));
+
+      await request(app.getHttpServer())
+        .post(ENDPOINT)
+        .send({ input: 'loop forever' })
+        .expect(504);
+
+      const [entry] = runStore.list();
+      expect(entry).toMatchObject({ status: 'failed', model: null });
+      expect(runStore.load(entry.id)?.error).toEqual({
+        statusCode: 504,
+        message: 'nope',
+      });
+    });
+
+    // The service puts the run id in the body of a failure it raises once the
+    // run has one, so a recorded failure lines up with its log line.
+    it('records a failed run under the run id the failure carried', async () => {
+      run.mockRejectedValue(
+        new GatewayTimeoutException({ message: 'nope', runId: RESULT.runId }),
+      );
+
+      await request(app.getHttpServer())
+        .post(ENDPOINT)
+        .send({ input: 'loop forever' })
+        .expect(504);
+
+      expect(runStore.list().map((entry) => entry.id)).toEqual([RESULT.runId]);
+    });
+
+    it('serves the index newest first', async () => {
+      await request(app.getHttpServer())
+        .post(ENDPOINT)
+        .send({ input: 'first' })
+        .expect(200);
+      run.mockResolvedValue({
+        ...RESULT,
+        runId: '00000000-0000-4000-8000-00000000ffff',
+        createdAt: '2026-06-01T00:00:00.000Z',
+      });
+      await request(app.getHttpServer())
+        .post(ENDPOINT)
+        .send({ input: 'second' })
+        .expect(200);
+
+      const response = await request(app.getHttpServer())
+        .get(RUNS)
+        .expect(200);
+
+      expect(response.body.data.map((entry: { input: string }) => entry.input)).toEqual([
+        'second',
+        'first',
+      ]);
+    });
+
+    it('does not record a run the caller abandoned', async () => {
+      run.mockRejectedValue(new RunAbortedError('the caller disconnected'));
+
+      await request(app.getHttpServer())
+        .post(`${ENDPOINT}/stream`)
+        .send({ input: 'never mind' })
+        .expect(200);
+
+      expect(runStore.list()).toEqual([]);
+    });
+
+    it('404s for a run it never recorded', () =>
+      request(app.getHttpServer())
+        .get(`${RUNS}/00000000-0000-4000-8000-0000000000aa`)
+        .expect(404));
+
+    it('rejects an id that is not a uuid', () =>
+      request(app.getHttpServer()).get(`${RUNS}/../../etc/passwd`).expect(404));
+  });
 });

@@ -22,3 +22,6 @@ npm-debug.log*
 
 # suite results written at runtime
 .eval-suites/
+
+# single-run results written at runtime
+.eval-runs/

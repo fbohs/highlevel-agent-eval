@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import {
+  fetchMemories,
   fetchModels,
+  fetchRun,
+  fetchRuns,
   fetchSkills,
   fetchTools,
   streamAgent,
   type AgentModel,
   type AgentRunResult,
   type AgentTool,
+  type StoredRunIndexEntry,
 } from '@/api/client'
 import TraceView from '@/components/TraceView.vue'
 import { hydrateSpans, startSpan, type TraceSpan } from '@/components/trace'
@@ -25,22 +29,34 @@ const skills = ref<AgentTool[]>([])
 // without asking.
 const selectedSkills = ref<string[]>([])
 
+const memories = ref<AgentTool[]>([])
+// Unselected by default for a blunter reason than skills: selecting nothing
+// pins Hermes' memory store empty, and that is what keeps a run from quietly
+// inheriting whatever the host has saved there.
+const selectedMemories = ref<string[]>([])
+
 const loading = ref(false)
 const output = ref('')
 const spans = ref<TraceSpan[]>([])
 const result = ref<AgentRunResult | null>(null)
 const error = ref<string | null>(null)
 
+const past = ref<StoredRunIndexEntry[]>([])
+// Set while a recorded run is on screen, so the view can say the answer is a
+// replay rather than something this page just produced.
+const replaying = ref<string | null>(null)
+
 let inFlight: AbortController | null = null
 
-// The backend owns both catalogues, so the pickers are populated from it
+// The backend owns every catalogue, so the pickers are populated from it
 // rather than from hardcoded lists that could drift out of sync.
 onMounted(async () => {
   try {
-    const [loadedModels, loadedTools, loadedSkills] = await Promise.all([
+    const [loadedModels, loadedTools, loadedSkills, loadedMemories] = await Promise.all([
       fetchModels(),
       fetchTools(),
       fetchSkills(),
+      fetchMemories(),
     ])
 
     models.value = loadedModels
@@ -48,10 +64,22 @@ onMounted(async () => {
     tools.value = loadedTools
     selectedTools.value = loadedTools.map((tool) => tool.id)
     skills.value = loadedSkills
+    memories.value = loadedMemories
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Could not load catalogues'
   }
+
+  await refreshPast()
 })
+
+async function refreshPast() {
+  try {
+    past.value = await fetchRuns()
+  } catch {
+    // A missing history is not worth an error banner over the run itself.
+    past.value = []
+  }
+}
 
 async function submit() {
   loading.value = true
@@ -59,6 +87,7 @@ async function submit() {
   spans.value = []
   result.value = null
   error.value = null
+  replaying.value = null
 
   inFlight = new AbortController()
 
@@ -71,6 +100,7 @@ async function submit() {
         // confused with "omitted", which enables every tool.
         tools: selectedTools.value,
         skills: selectedSkills.value,
+        memories: selectedMemories.value,
       },
       (event) => {
         switch (event.type) {
@@ -101,14 +131,47 @@ async function submit() {
       error.value = e instanceof Error ? e.message : 'Unknown error'
     }
   } finally {
+    const abandoned = inFlight.signal.aborted
     inFlight = null
     loading.value = false
+    // The backend records every run it is asked for except an abandoned one,
+    // so the history is refreshed on a failure too.
+    if (!abandoned) await refreshPast()
   }
 }
 
 function finish(tool: string, durationMs: number, isError: boolean) {
   const span = spans.value.find((item) => item.tool === tool && item.durationMs === null)
   if (span) Object.assign(span, { durationMs, isError })
+}
+
+// Puts a recorded run back on screen. The form is restored too, so the reader
+// sees what was asked and can re-run it with one click rather than
+// reconstructing the selection from the trace.
+async function open(id: string) {
+  if (!id || loading.value) return
+
+  error.value = null
+
+  try {
+    const run = await fetchRun(id)
+
+    input.value = run.request.input
+    model.value = run.result?.model ?? run.request.model ?? model.value
+    selectedTools.value = [...(run.result?.toolsSelected ?? run.request.tools ?? [])]
+    selectedSkills.value = [...(run.result?.skillsSelected ?? run.request.skills ?? [])]
+    selectedMemories.value = [...(run.result?.memoriesSelected ?? run.request.memories ?? [])]
+
+    result.value = run.result
+    output.value = run.result?.output ?? ''
+    // An empty span list makes hydrateSpans rebuild the trace from the stored
+    // tool events, which is all a replay has — there were no live frames.
+    spans.value = run.result ? hydrateSpans([], run.result) : []
+    error.value = run.error?.message ?? null
+    replaying.value = id
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : 'Could not open that run'
+  }
 }
 
 function cancel() {
@@ -150,9 +213,22 @@ function cancel() {
           {{ skill.label }}
         </label>
         <p class="aside">
-          Selecting any skill turns on Hermes' skills toolset for the run, which rewrites one key
-          in its config. The suite's own arms set this themselves — it is part of the configuration
-          being compared, not a choice there.
+          Selecting any skill turns on Hermes' skills toolset for the run, which rewrites one key in
+          its config.
+        </p>
+      </fieldset>
+
+      <fieldset :disabled="!memories.length">
+        <legend>Memory</legend>
+        <label v-for="memory in memories" :key="memory.id" class="tool">
+          <input v-model="selectedMemories" type="checkbox" :value="memory.id" />
+          {{ memory.label }}
+        </label>
+        <p class="aside">
+          Read-only: the agent is given these notes, and has no tool to write one. Selecting none
+          pins Hermes' memory store empty for the run — Hermes injects whatever is in it whether or
+          not the memory toolset is on, so leaving it alone would hand the run the host's own saved
+          facts.
         </p>
       </fieldset>
 
@@ -161,8 +237,28 @@ function cancel() {
           {{ loading ? 'Running…' : 'Run agent' }}
         </button>
         <button v-if="loading" type="button" @click="cancel">Cancel</button>
+
+        <label v-if="past.length && !loading" class="history">
+          Earlier run
+          <select :value="replaying ?? ''" @change="open(($event.target as HTMLSelectElement).value)">
+            <option value="">—</option>
+            <option v-for="entry in past" :key="entry.id" :value="entry.id">
+              {{ new Date(entry.createdAt).toLocaleString() }} ·
+              {{ entry.status === 'failed' ? 'failed' : entry.model }} · {{ entry.input }}
+            </option>
+          </select>
+        </label>
       </div>
+
+      <p class="plan">
+        Every run started here is recorded, so it survives a refresh. Suite runs are not — a suite
+        keeps its own, under the Suite tab.
+      </p>
     </form>
+
+    <p v-if="replaying" class="replay">
+      Showing a recorded run. The form holds what it was asked, so running again repeats it.
+    </p>
 
     <TraceView
       v-if="spans.length || result"
@@ -193,9 +289,11 @@ function cancel() {
   gap: 1rem;
 }
 
+/* The page is as wide as the suite's, so the form is capped rather than
+   stretched: a text field the width of a comparison matrix is unreadable. */
 form {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 34rem);
   gap: 1rem;
 }
 
@@ -249,15 +347,40 @@ legend {
 }
 
 .actions {
-  display: grid;
-  grid-auto-flow: column;
-  justify-content: start;
-  gap: 0.5rem;
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.history {
+  font-size: 0.8125rem;
+}
+
+.history select {
+  padding: 0.375rem;
+  /* The option text carries a truncated prompt, so the control is capped and
+     the text clipped rather than letting the row drive the form's width. */
+  max-width: 22rem;
+}
+
+.plan,
+.replay {
+  margin: 0;
+  font-size: 0.75rem;
+  color: #71717a;
+  max-width: 44rem;
 }
 
 details {
   margin-top: 1rem;
   font-size: 0.875rem;
+  /* The raw run's JSON is one long unbroken line. minmax(0, 1fr) caps the
+     track, but a grid item still floors at its own min-content width unless
+     told otherwise, and <details> is the item here — the <pre> that scrolls is
+     a level below it. Without this the item outgrows the track and the page
+     scrolls sideways instead of the <pre>. */
+  min-width: 0;
 }
 
 summary {
@@ -269,14 +392,13 @@ summary {
 .result {
   background: #f4f4f5;
   padding: 1rem;
-  overflow-x: auto;
-}
-
-.output {
+  /* Both wrap rather than scroll. pre-wrap breaks on spaces only, and both of
+     these carry long unbroken tokens — a url or an id in an answer, a single
+     JSON line in the raw run — so anywhere is what actually keeps them inside
+     the column. */
   white-space: pre-wrap;
-  /* pre-wrap breaks on spaces only, and an answer can carry a long unbroken
-     token — a url, an id. */
   overflow-wrap: anywhere;
+  overflow-x: auto;
 }
 
 .caret {

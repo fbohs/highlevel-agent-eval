@@ -17,6 +17,12 @@ import {
 } from './hermes-runs.js';
 import { HERMES_CLIENT } from './hermes.provider.js';
 import {
+  AGENT_MEMORY_IDS,
+  HermesMemoryTarget,
+  defaultMemoryDir,
+  publishMemory,
+} from './memory.js';
+import {
   AGENT_MODEL_IDS,
   AgentModel,
   DEFAULT_AGENT_MODEL,
@@ -52,6 +58,7 @@ export interface AgentRunResult {
   model: string;
   toolsSelected: string[];
   skillsSelected: string[];
+  memoriesSelected: string[];
   // Every tool the run called, in order, with our MCP tools reduced to their
   // catalogue id. A task's `mustUse` matches on the ids; `noTools` fails on any
   // entry at all, built-ins included.
@@ -76,6 +83,7 @@ export type AgentStreamEvent =
       model: string;
       toolsSelected: string[];
       skillsSelected: string[];
+      memoriesSelected: string[];
     }
   | { type: 'output.delta'; text: string }
   | { type: 'tool.started'; tool: string; builtIn: boolean }
@@ -92,6 +100,14 @@ export interface AgentRunOptions {
 // upstream failure. Nothing is listening, so there is no status to map it to.
 export class RunAbortedError extends Error {}
 
+// The four axes of a configuration, resolved from the request before it queues.
+interface Selection {
+  model: AgentModel;
+  tools: string[];
+  skills: string[];
+  memories: string[];
+}
+
 // Hermes owns the step loop and the tool executions, so one run covers the
 // whole task. The only budget left on this side is wall clock.
 const DEADLINE_MS = 300_000;
@@ -102,6 +118,7 @@ export class AgentService {
   private readonly provider: string;
   private readonly stateDir: string;
   private readonly hermesConfig: HermesConfigTarget;
+  private readonly hermesMemory: HermesMemoryTarget;
   private tail: Promise<void> = Promise.resolve();
 
   constructor(
@@ -115,6 +132,9 @@ export class AgentService {
       configPath,
       skillsDir: defaultSkillsDir(configPath),
     };
+    // Neither directory is relocatable, so both are derived from the config
+    // path rather than configured separately.
+    this.hermesMemory = { memoryDir: defaultMemoryDir(configPath) };
   }
 
   async run(
@@ -123,22 +143,24 @@ export class AgentService {
   ): Promise<AgentRunResult> {
     // Validated before queueing, so a bad request is still rejected
     // immediately rather than waiting behind a suite.
-    const model = this.resolveModel(dto.model);
-    const toolsSelected = this.resolveTools(dto.tools);
-    const skillsSelected = this.resolveSkills(dto.skills);
+    const selection: Selection = {
+      model: this.resolveModel(dto.model),
+      tools: this.resolveTools(dto.tools),
+      skills: this.resolveSkills(dto.skills),
+      memories: this.resolveMemories(dto.memories),
+    };
 
-    return this.serialise(() =>
-      this.runExclusive(dto, model, toolsSelected, skillsSelected, options),
-    );
+    return this.serialise(() => this.runExclusive(dto, selection, options));
   }
 
   // selection.json holds one selection at a time and the MCP server reads it
   // at the moment a tool is called, so two runs in flight would scope each
   // other's tools — silently, and with a plausible-looking answer either way.
-  // The skills axis is enforced the same way, by rewriting one key in the
-  // harness' own config before the run, so it needs the same single writer.
-  // A suite drives dozens of runs through here while the single-run UI stays
-  // live, so the guard belongs on this side rather than in each caller.
+  // The skills and memory axes are enforced the same way, by writing the
+  // harness' own config and memory store before the run, so they need the same
+  // single writer. A suite drives dozens of runs through here while the
+  // single-run UI stays live, so the guard belongs on this side rather than in
+  // each caller.
   private serialise<T>(work: () => Promise<T>): Promise<T> {
     const mine = this.tail.then(work, work);
     this.tail = mine.then(
@@ -151,9 +173,7 @@ export class AgentService {
 
   private async runExclusive(
     dto: RunAgentDto,
-    model: AgentModel,
-    toolsSelected: string[],
-    skillsSelected: string[],
+    selection: Selection,
     options: AgentRunOptions,
   ): Promise<AgentRunResult> {
     // The caller may have left while this run sat in the queue.
@@ -161,34 +181,30 @@ export class AgentService {
       throw new RunAbortedError('the caller disconnected');
     }
 
+    const { model, tools, skills, memories } = selection;
     const runId = randomUUID();
     const deadline = AbortSignal.timeout(DEADLINE_MS);
     const startedAt = Date.now();
 
-    // Both must land before the run starts: the MCP server reads the selection
-    // when a tool is called, and Hermes reads its own config when the turn
-    // begins. Neither needs a gateway restart — only MCP server registration
-    // is startup-only.
-    publishSelection(this.stateDir, runId, toolsSelected);
-    publishSkills(this.hermesConfig, skillsSelected);
+    // All three must land before the run starts: the MCP server reads the
+    // selection when a tool is called, and Hermes reads its own config and
+    // loads the memory store when the turn begins — the memory snapshot is
+    // frozen at load, so a later write would not reach this run. None of them
+    // needs a gateway restart; only MCP server registration is startup-only.
+    publishSelection(this.stateDir, runId, tools);
+    publishSkills(this.hermesConfig, skills);
+    publishMemory(this.hermesMemory, memories);
 
     options.onEvent?.({
       type: 'run.started',
       runId,
       model: model.id,
-      toolsSelected,
-      skillsSelected,
+      toolsSelected: tools,
+      skillsSelected: skills,
+      memoriesSelected: memories,
     });
 
-    const run = await this.execute(
-      dto,
-      model,
-      toolsSelected,
-      skillsSelected,
-      deadline,
-      runId,
-      options,
-    );
+    const run = await this.execute(dto, selection, deadline, runId, options);
 
     if (!run.output) {
       this.log('empty', runId, model);
@@ -233,8 +249,9 @@ export class AgentService {
     return {
       output: run.output,
       model: model.id,
-      toolsSelected,
-      skillsSelected,
+      toolsSelected: tools,
+      skillsSelected: skills,
+      memoriesSelected: memories,
       toolsCalled,
       toolEvents,
       evalToolCalls: readToolCalls(this.stateDir, runId),
@@ -291,22 +308,42 @@ export class AgentService {
     return [...new Set(ids)];
   }
 
+  // Omitting memories means none, for a stronger reason than skills: whatever
+  // is in ~/.hermes/memories/{MEMORY,USER}.md is injected into every run
+  // whether or not the memory toolset is enabled, so an unasked-for run has to
+  // be pinned to no memory rather than left to inherit the host's.
+  private resolveMemories(ids: string[] | undefined): string[] {
+    if (!ids) return [];
+
+    const unknown = ids.filter((id) => !AGENT_MEMORY_IDS.includes(id));
+    if (unknown.length) {
+      throw new BadRequestException(
+        `memories must be a subset of: ${AGENT_MEMORY_IDS.join(', ')}`,
+      );
+    }
+
+    return [...new Set(ids)];
+  }
+
   private async execute(
     dto: RunAgentDto,
-    model: AgentModel,
-    toolsSelected: readonly string[],
-    skillsSelected: readonly string[],
+    selection: Selection,
     deadline: AbortSignal,
     runId: string,
     options: AgentRunOptions,
   ) {
+    const { model, tools, skills } = selection;
     const { onEvent, signal } = options;
 
     try {
       return await this.client.run({
         model: model.id,
         provider: this.provider,
-        instructions: toolsSystemPrompt(toolsSelected, skillsSelected),
+        // The memory selection is deliberately absent: Hermes injects the
+        // store's contents itself, so a memory-on arm needs no prompt text and
+        // the two arms of a memory comparison differ in the memory block
+        // alone. Skills needed a line because nothing told the model to look.
+        instructions: toolsSystemPrompt(tools, skills),
         input: dto.input,
         signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
         onEvent: onEvent && ((event) => onEvent(toStreamEvent(event))),

@@ -2,12 +2,9 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { AgentService, RunAbortedError } from '../agent/agent.service.js';
 import { describeHttpError } from '../common/http-error.js';
-import {
-  EVAL_CONFIG_IDS,
-  EVAL_CONFIGS,
-  EvalConfig,
-  findEvalConfig,
-} from './configs.js';
+import { AGENT_MODEL_IDS } from '../agent/models.js';
+import { AGENT_TOOL_IDS } from '../agent/tools/order-tools.js';
+import { buildEvalConfigs, EvalConfig } from './configs.js';
 import { DEFAULT_REPEATS, RunSuiteDto } from './dto/run-suite.dto.js';
 import { scoreRun } from './score.js';
 import { SuiteSummary, summarise } from './stats.js';
@@ -43,10 +40,14 @@ export class EvalService {
     dto: RunSuiteDto,
     options: RunSuiteOptions = {},
   ): Promise<ScoredSuite> {
-    // Narrowed before the suite records its arms, so a suite file says what
-    // actually ran rather than what the catalogue declares.
-    const configs = this.resolveConfigs(dto.configs).map((config) =>
-      narrowSkills(config, dto.skills),
+    // One arm per model, every arm sharing the request's tools, skills and
+    // memory. The omission rules are RunAgentDto's: no tools named means every
+    // tool, no skills or memories named means none.
+    const configs = buildEvalConfigs(
+      dto.models ?? AGENT_MODEL_IDS,
+      dto.tools ?? AGENT_TOOL_IDS,
+      dto.skills ?? [],
+      dto.memories ?? [],
     );
     const tasks = this.resolveTasks(dto.tasks);
     const repeats = dto.repeats ?? DEFAULT_REPEATS;
@@ -55,6 +56,7 @@ export class EvalService {
       id: randomUUID(),
       createdAt: new Date().toISOString(),
       completedAt: null,
+      configs,
       configIds: configs.map((config) => config.id),
       taskIds: tasks.map((task) => task.id),
       repeats,
@@ -129,6 +131,7 @@ export class EvalService {
           model: config.model,
           tools: [...config.tools],
           skills: [...config.skills],
+          memories: [...config.memories],
         },
         { signal },
       );
@@ -161,22 +164,6 @@ export class EvalService {
     }
   }
 
-  private resolveConfigs(ids: string[] | undefined): EvalConfig[] {
-    if (!ids) return [...EVAL_CONFIGS];
-
-    return ids.map((id) => {
-      const config = findEvalConfig(id);
-      // The DTO already rejects unknown ids; this guards non-HTTP callers.
-      if (!config) {
-        throw new BadRequestException(
-          `configs must be a subset of: ${EVAL_CONFIG_IDS.join(', ')}`,
-        );
-      }
-
-      return config;
-    });
-  }
-
   private resolveTasks(ids: string[] | undefined): EvalTask[] {
     if (!ids) return [...EVAL_TASKS];
 
@@ -191,21 +178,6 @@ export class EvalService {
       return task;
     });
   }
-}
-
-// An arm declares whether it has skills; a suite may narrow which ones. The
-// intersection keeps both honest: a skills-off arm cannot be turned on from
-// here, and an arm cannot expose a skill the suite excluded.
-function narrowSkills(
-  config: EvalConfig,
-  allowed: readonly string[] | undefined,
-): EvalConfig {
-  if (!allowed) return config;
-
-  const skills = config.skills.filter((id) => allowed.includes(id));
-  return skills.length === config.skills.length
-    ? config
-    : { ...config, skills };
 }
 
 // Repeats outermost: a suite abandoned part way still holds a complete pass
