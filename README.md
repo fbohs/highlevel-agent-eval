@@ -483,7 +483,7 @@ set by how many *tasks* separated the two arms. Raising repeats multiplies what
 a suite costs in tokens and buys no resolution.
 
 Measured, one repeat, against the real harness. Each row names the stored suite
-it came from, under `EVAL_SUITES_DIR`:
+it came from, committed under [`results/suites/`](./results/suites):
 
 | Comparison | Tasks | Result | Suite |
 | --- | --- | --- | --- |
