@@ -26,8 +26,10 @@ resolution — see [`COSTS.md`](./COSTS.md). More *tasks* are the only lever.
 **The dataset is twenty-four tasks over three orders.** Six need the
 calculator, six need the fixture skill, six need the fixture memory, two forbid
 tools. It is demonstrably *not* enough to separate Opus 5 from Haiku 4.5:
-measured, they scored 12/12 each over the original eighteen and nothing
-separated them. The honest reading of that result is "these tasks do not
+measured over all twenty-four with the skill and the memory on, they scored
+15/24 each and agreed on *every single task* — zero differing, so the sign test
+had nothing to test (suite `531fde65`). An earlier ten-task head-to-head was
+10/10 each. The honest reading of that result is "these tasks do not
 discriminate between these models", not "the models are equivalent". The six
 memory tasks do not change that either — both models scored 6/6 with the
 memory and 0/6 without it, which separates the fixture cleanly and the models

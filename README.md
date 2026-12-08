@@ -310,7 +310,8 @@ Hermes' memory:
         "result": "{\"status\":\"shipped\",\"total\":49.5}",
         "isError": false,
         "denied": false,
-        "durationMs": 1
+        "durationMs": 1,
+        "at": "2026-12-06T00:20:17.214Z"
       }
     ],
     "runId": "d290f1ee-6c54-4b01-90e6-d701748f0851",
@@ -321,6 +322,11 @@ Hermes' memory:
   }
 }
 ```
+
+Every field above is the backend's except `evalToolCalls[].at`, which the MCP
+server stamps when the call completed and the backend passes through unread —
+`readToolCalls` spreads each trajectory entry, so a field the server adds
+reaches the client without the `ToolCall` interface declaring it.
 
 `400` — unknown fields are rejected, not ignored:
 
@@ -422,11 +428,16 @@ suites over the same models, one with the axis on and one with it off, compared
 by hand — the sign test cannot see across suites. The six skill tasks and six
 memory tasks still earn their place: with the axis off, no arm can pass them,
 so the comparison is being run on tasks the models genuinely cannot bluff.
-**No arm turns skills and memory on together**: both answer "did extra context
-help", so a verdict on such an arm could not be attributed to either. A suite
-can narrow which skills or memories a variant arm gets; an arm with neither
-stays off either way, so the pairing cannot be accidentally collapsed from the
-UI.
+**Do not turn skills and memory on together when the question is about an
+axis**: both answer "did extra context help", so comparing such a suite against
+one with both off attributes a difference to neither. Nothing enforces this.
+`buildEvalConfigs` passes whatever was requested to every arm, and the UI
+offers the two fieldsets independently, because the constraint belongs to the
+comparison being drawn rather than to the run — a suite with both on is a
+perfectly valid model-vs-model head-to-head, and is the right thing to run when
+the models are the question. A suite can also narrow which skills or memories
+the arms get, but **every arm gets the same selection**: the only thing that
+varies within a suite is the model.
 
 ### Is one configuration better?
 
@@ -471,15 +482,27 @@ outcome against a lucky sample; they cannot move the `2^(1-m)` floor, which is
 set by how many *tasks* separated the two arms. Raising repeats multiplies what
 a suite costs in tokens and buys no resolution.
 
-Measured, one repeat, against the real harness:
+Measured, one repeat, against the real harness. Each row names the stored suite
+it came from, under `EVAL_SUITES_DIR`:
 
-| Comparison | Result |
-| --- | --- |
-| Opus 5 both tools vs Opus 5 lookup only | 12/12 against 6/12, six tasks apart in one direction, p = 0.031 — **a verdict** |
-| Opus 5 both tools vs Haiku 4.5 both tools | 12/12 each, nothing separated them — **no verdict**, and the note says there is nothing to test |
+| Comparison | Tasks | Result | Suite |
+| --- | --- | --- | --- |
+| Haiku 4.5 vs Opus 5, skill and memory on | 24 | 15/24 each, and they agreed on **every** task — 0 differing, so there is nothing for the sign test to test — **no verdict** | `531fde65` |
+| Opus 5 both tools vs Opus 5 lookup only | 12 | 12/12 against 6/12, six tasks apart in one direction, p = 0.031 — **a verdict** | `4796590b` |
+| Opus 5 both tools vs Haiku 4.5 both tools | 10 | 10/10 each, nothing separated them — **no verdict** | `aec2872a` |
 
-The second line is the more useful one: these tasks do not discriminate between
-those two models. Harder tasks would be the lever, not more repeats.
+The first row is the only one reproducible as a single suite today, and is the
+most useful: these tasks do not discriminate between those two models at all.
+Harder tasks would be the lever, not more repeats.
+
+The other two ran under the **earlier arm shape**, which could put two arms on
+the same model with different tools. `buildEvalConfigs` now derives one arm per
+model named and deduplicates, so two Opus arms collapse into one: asking the
+second row's question today means two suites compared by hand, which loses the
+p-value, since the sign test cannot pair across suites. `COSTS.md` notes the
+same limitation about the axis row in its cost table. Both are kept because the
+second row is the clearest measured example of what a verdict looks like — not
+as a recipe.
 
 Latency and completion tokens are reported as medians and explicitly marked
 descriptive. They are not tested, and prompt tokens are not compared across
